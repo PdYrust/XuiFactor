@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"path/filepath"
 	"strings"
 )
 
@@ -15,26 +14,25 @@ const maxConfigBytes = 16 << 20 // 16 MiB
 type RewrittenConfig struct {
 	JSON           []byte
 	FrontendListen string
-	BackendNetwork string // "unix" or "tcp"
+	BackendNetwork string // "tcp"
 	BackendAddress string
-	SOCKPerm       string
 	Tags           []string
 }
 
 // RewriteConfig prepares an in-memory Xray config for the real Xray binary:
-//   - redirects api.listen to backendSock (leaving any dokodomo api inbound on
-//     its original 127.0.0.1:<port> so the shim serves that exact address),
+//   - redirects api.listen to a private loopback TCP backendListen address while
+//     the shim immediately binds the original 127.0.0.1:<apiPort>,
 //   - rewrites factored (>1x) client emails to collision-free per-inbound labels,
 //   - preserves all other fields, outbounds, routing, and stream settings verbatim.
-func RewriteConfig(raw []byte, snap PolicySnapshot, backendSock string) (RewrittenConfig, error) {
+func RewriteConfig(raw []byte, snap PolicySnapshot, backendListen string) (RewrittenConfig, error) {
 	if len(raw) == 0 {
 		return RewrittenConfig{}, errors.New("empty xray config")
 	}
 	if len(raw) > maxConfigBytes {
 		return RewrittenConfig{}, fmt.Errorf("xray config exceeds %d bytes", maxConfigBytes)
 	}
-	if backendSock == "" || !filepath.IsAbs(backendSock) || strings.ContainsAny(backendSock, "\x00\n\r") {
-		return RewrittenConfig{}, fmt.Errorf("invalid backend socket path %q", backendSock)
+	if err := validateLoopbackListen(backendListen); err != nil {
+		return RewrittenConfig{}, err
 	}
 
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -49,12 +47,11 @@ func RewriteConfig(raw []byte, snap PolicySnapshot, backendSock string) (Rewritt
 
 	table := Compile(snap)
 	out := RewrittenConfig{
-		BackendNetwork: "unix",
-		BackendAddress: backendSock,
-		SOCKPerm:       "0600",
+		BackendNetwork: "tcp",
+		BackendAddress: backendListen,
 	}
 
-	// Redirect api.listen to our private backend unix socket.
+	// Redirect api.listen to our private loopback backend port.
 	apiRaw, hasAPI := doc["api"]
 	if !hasAPI {
 		return RewrittenConfig{}, errors.New("xray config has no api section")
@@ -63,7 +60,7 @@ func RewriteConfig(raw []byte, snap PolicySnapshot, backendSock string) (Rewritt
 	if err := decodeObject(apiRaw, &apiDoc); err != nil {
 		return RewrittenConfig{}, fmt.Errorf("parse xray api section: %w", err)
 	}
-	apiTag, frontendListen, err := rewriteAPI(apiDoc, doc["inbounds"], backendSock, out.SOCKPerm)
+	apiTag, frontendListen, err := rewriteAPI(apiDoc, doc["inbounds"], backendListen)
 	if err != nil {
 		return RewrittenConfig{}, err
 	}
@@ -76,7 +73,7 @@ func RewriteConfig(raw []byte, snap PolicySnapshot, backendSock string) (Rewritt
 
 	// Rewrite client emails inside every user inbound, and drop the legacy
 	// dokodemo/tunnel API inbound from real Xray's config so real Xray only
-	// listens on our private backend unix socket while our shim owns 127.0.0.1:<apiPort>.
+	// listens on our private loopback backend port while our shim owns 127.0.0.1:<apiPort>.
 	inboundsRaw, hasInbounds := doc["inbounds"]
 	if hasInbounds {
 		updatedInbounds, tags, err := rewriteInbounds(inboundsRaw, apiTag, table)
@@ -95,14 +92,26 @@ func RewriteConfig(raw []byte, snap PolicySnapshot, backendSock string) (Rewritt
 	return out, nil
 }
 
-func rewriteAPI(apiDoc map[string]json.RawMessage, inboundsRaw json.RawMessage, backendSock, sockPerm string) (apiTag string, frontendListen string, err error) {
-	// Xray's ListenSystemTCP splits comma-suffixed permissions on unix sockets
-	// (system_listener.go:176); append ,0600 so the socket is never world-writable.
-	if sockPerm != "" {
-		apiDoc["listen"] = mustMarshalString(backendSock + "," + sockPerm)
-	} else {
-		apiDoc["listen"] = mustMarshalString(backendSock)
+func validateLoopbackListen(addr string) error {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("invalid backend listen address %q: %w", addr, err)
 	}
+	if host != "127.0.0.1" && host != "::1" {
+		return fmt.Errorf("backend listen address %q must bind loopback only", addr)
+	}
+	if portStr == "" {
+		return fmt.Errorf("backend listen address %q missing port", addr)
+	}
+	var port int
+	if _, err := fmt.Sscanf(portStr, "%d", &port); err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("invalid backend listen port in %q", addr)
+	}
+	return nil
+}
+
+func rewriteAPI(apiDoc map[string]json.RawMessage, inboundsRaw json.RawMessage, backendListen string) (apiTag string, frontendListen string, err error) {
+	apiDoc["listen"] = mustMarshalString(backendListen)
 	_ = json.Unmarshal(apiDoc["tag"], &apiTag)
 
 	var inbounds []json.RawMessage
@@ -134,7 +143,7 @@ func rewriteAPI(apiDoc map[string]json.RawMessage, inboundsRaw json.RawMessage, 
 		}
 	}
 
-	// Modern Xray api.listen without dokodemo-door inbound: listen on loopback port 0 if none specified.
+	// Modern Xray api.listen without dokodemo-door inbound: listen on original TCP address if specified.
 	if listenRaw, ok := apiDoc["listen"]; ok {
 		var origListen string
 		if err := json.Unmarshal(listenRaw, &origListen); err == nil && origListen != "" && !strings.HasPrefix(origListen, "/") && !strings.HasPrefix(origListen, "@") {

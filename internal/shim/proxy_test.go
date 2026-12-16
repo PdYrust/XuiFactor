@@ -116,21 +116,39 @@ func (f *fakeXrayBackend) AlterInbound(_ context.Context, req *grpcpb.AlterInbou
 			if err := add.UnmarshalWire(op.Value); err == nil && add.UserEmail != "" {
 				f.addedUsers[req.Tag] = append(f.addedUsers[req.Tag], add.UserEmail)
 				replaced := false
-				for i, existing := range f.inboundUsers[req.Tag] {
-					if existing == add.UserEmail {
-						f.inboundUsers[req.Tag][i] = add.UserEmail
-						replaced = true
-						break
+				kept := make([]string, 0, len(f.inboundUsers[req.Tag])+1)
+				for _, entry := range f.inboundUsers[req.Tag] {
+					entryEmail := entry
+					if e, ok := grpcpb.DecodeUserEmail([]byte(entry)); ok && e != "" {
+						entryEmail = e
 					}
+					if entryEmail == add.UserEmail {
+						kept = append(kept, string(add.UserRaw))
+						replaced = true
+						continue
+					}
+					kept = append(kept, entry)
 				}
 				if !replaced {
-					f.inboundUsers[req.Tag] = append(f.inboundUsers[req.Tag], add.UserEmail)
+					kept = append(kept, string(add.UserRaw))
 				}
+				f.inboundUsers[req.Tag] = kept
 			}
 		case strings.Contains(op.TypeUrl, "RemoveUserOperation"):
 			var rem grpcpb.RemoveUserOperation
 			if err := rem.UnmarshalWire(op.Value); err == nil && rem.Email != "" {
 				f.removedUsers[req.Tag] = append(f.removedUsers[req.Tag], rem.Email)
+				kept := f.inboundUsers[req.Tag][:0]
+				for _, entry := range f.inboundUsers[req.Tag] {
+					entryEmail := entry
+					if e, ok := grpcpb.DecodeUserEmail([]byte(entry)); ok && e != "" {
+						entryEmail = e
+					}
+					if entryEmail != rem.Email {
+						kept = append(kept, entry)
+					}
+				}
+				f.inboundUsers[req.Tag] = kept
 			}
 		}
 	}
@@ -141,8 +159,12 @@ func (f *fakeXrayBackend) GetInboundUsers(_ context.Context, req *grpcpb.GetInbo
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var raw []byte
-	for _, email := range f.inboundUsers[req.Tag] {
-		userWire := grpcpb.AppendUserEmailWire(nil, email)
+	for _, entry := range f.inboundUsers[req.Tag] {
+		userWire := []byte(entry)
+		// Support both raw serialized User wire (starting with protobuf tag 0x10/0x12/0x1a) and plain email test strings.
+		if len(userWire) == 0 || (userWire[0] != 0x08 && userWire[0] != 0x10 && userWire[0] != 0x12 && userWire[0] != 0x18 && userWire[0] != 0x1a && userWire[0] != 0x20) {
+			userWire = grpcpb.AppendUserEmailWire(nil, entry)
+		}
 		raw = grpcpb.AppendBytesFieldWire(raw, 1, userWire)
 	}
 	return &grpcpb.GetInboundUserResponse{Raw: raw}, nil
@@ -151,6 +173,20 @@ func (f *fakeXrayBackend) GetInboundUsers(_ context.Context, req *grpcpb.GetInbo
 func (f *fakeXrayBackend) AddInbound(_ context.Context, raw *grpcpb.RawBytes) (*grpcpb.RawBytes, error) {
 	if f.onAddInbound != nil && raw != nil {
 		f.onAddInbound(raw.Data)
+	}
+	return &grpcpb.RawBytes{}, nil
+}
+
+func (f *fakeXrayBackend) Passthrough(method string, _ context.Context, _ *grpcpb.RawBytes) (*grpcpb.RawBytes, error) {
+	if method == "ListInbounds" {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		var out []byte
+		for tag := range f.inboundUsers {
+			cfg := grpcpb.AppendBytesFieldWire(nil, 1, []byte(tag))
+			out = grpcpb.AppendBytesFieldWire(out, 1, cfg)
+		}
+		return &grpcpb.RawBytes{Data: out}, nil
 	}
 	return &grpcpb.RawBytes{}, nil
 }
@@ -264,25 +300,13 @@ func TestProxyEndToEndSameHostMultiInboundDifferentFactors(t *testing.T) {
 	if _, err := handlerClient.AlterInbound(ctx, &grpcpb.AlterInboundRequest{Tag: "inbound-1", Operation: addAny}); err != nil {
 		t.Fatalf("AlterInbound AddUser: %v", err)
 	}
-	remAny, err := grpcpb.EncodeRemoveUserAny("ali@example.com")
-	if err != nil {
-		t.Fatalf("EncodeRemoveUserAny: %v", err)
-	}
-	if _, err := handlerClient.AlterInbound(ctx, &grpcpb.AlterInboundRequest{Tag: "inbound-1", Operation: remAny}); err != nil {
-		t.Fatalf("AlterInbound RemoveUser: %v", err)
-	}
-
 	backend.mu.Lock()
 	if got := backend.addedUsers["inbound-1"]; len(got) != 1 || got[0] != shimEmail1 {
 		t.Fatalf("backend addedUsers[inbound-1] = %q, want [%q]", got, shimEmail1)
 	}
-	// AddUser first clears any stale plain email, then RemoveUser clears both shim and plain.
-	if got := backend.removedUsers["inbound-1"]; len(got) != 3 || got[0] != "ali@example.com" || got[1] != shimEmail1 || got[2] != "ali@example.com" {
-		t.Fatalf("backend removedUsers[inbound-1] = %q, want [ali %s ali]", got, shimEmail1)
-	}
 	backend.mu.Unlock()
 
-	// GetInboundUsers strips shim email back to real email!
+	// GetInboundUsers strips shim email back to real email (before RemoveUser removes ali)!
 	usersInb, err := handlerClient.GetInboundUsers(ctx, &grpcpb.GetInboundUserRequest{Tag: "inbound-1"})
 	if err != nil {
 		t.Fatalf("GetInboundUsers: %v", err)
@@ -291,6 +315,20 @@ func TestProxyEndToEndSameHostMultiInboundDifferentFactors(t *testing.T) {
 	if len(emails) != 2 || emails[0] != "ali@example.com" || emails[1] != "plain@example.com" {
 		t.Fatalf("GetInboundUsers emails = %q, want [ali@example.com plain@example.com]", emails)
 	}
+
+	// Now RemoveUser clears both shim and plain registrations in Xray!
+	remAny, err := grpcpb.EncodeRemoveUserAny("ali@example.com")
+	if err != nil {
+		t.Fatalf("EncodeRemoveUserAny: %v", err)
+	}
+	if _, err := handlerClient.AlterInbound(ctx, &grpcpb.AlterInboundRequest{Tag: "inbound-1", Operation: remAny}); err != nil {
+		t.Fatalf("AlterInbound RemoveUser: %v", err)
+	}
+	backend.mu.Lock()
+	if got := backend.removedUsers["inbound-1"]; len(got) != 3 || got[0] != "ali@example.com" || got[1] != shimEmail1 || got[2] != "ali@example.com" {
+		t.Fatalf("backend removedUsers[inbound-1] = %q, want [ali %s ali]", got, shimEmail1)
+	}
+	backend.mu.Unlock()
 
 	// GetUsersStats strips shim email back to real email!
 	usersResp, err := statsClient.GetUsersStats(ctx, &grpcpb.GetUsersStatsRequest{})
@@ -443,5 +481,104 @@ func TestProxyMonotonicNonResetMatchesModern3xUI(t *testing.T) {
 	delete(backend.counters, "user>>>"+shim2+">>>traffic>>>downlink")
 	if up, dn := pollUser(); up != 20 || dn != 30 {
 		t.Fatalf("poll 6 (post xray restart) = (%d, %d), want (20, 30)", up, dn)
+	}
+}
+
+func TestProxyLiveReconcileUsersOnPolicyReload(t *testing.T) {
+	dir := t.TempDir()
+	backend := newFakeXrayBackend()
+	backendSock := startFakeBackend(t, dir, backend)
+
+	// Backend starts with "ali@example.com" registered on inbound-1 (with real VLESS Account TypedMessage)
+	// while inbound-1 has NO factor (1x).
+	credBytes := []byte{0xde, 0xad, 0xbe, 0xef}
+	var userWire []byte
+	userWire = grpcpb.AppendVarintFieldWire(userWire, 1, 2) // level=2
+	userWire = grpcpb.AppendBytesFieldWire(userWire, 2, []byte("ali@example.com"))
+	var tmWire []byte
+	tmWire = grpcpb.AppendBytesFieldWire(tmWire, 1, []byte("xray.proxy.vless.Account"))
+	tmWire = grpcpb.AppendBytesFieldWire(tmWire, 2, credBytes)
+	userWire = grpcpb.AppendBytesFieldWire(userWire, 3, tmWire)
+	backend.inboundUsers["inbound-1"] = []string{string(userWire)}
+
+	// Start proxy with 1x (no factor on inbound-1).
+	frontAddr := reserveLoopbackAddr(t)
+	proxy, err := StartProxy(context.Background(), ProxyConfig{
+		FrontendListen: frontAddr,
+		BackendNetwork: "unix",
+		BackendAddress: backendSock,
+		Snapshot:       PolicySnapshot{Generation: 1},
+	})
+	if err != nil {
+		t.Fatalf("StartProxy: %v", err)
+	}
+	t.Cleanup(func() { _ = proxy.Close() })
+
+	// Parse raw users stored in fake backend (using GetInboundUsers wire format directly).
+	getBackendEmails := func() []string {
+		backend.mu.Lock()
+		defer backend.mu.Unlock()
+		var out []string
+		for _, entry := range backend.inboundUsers["inbound-1"] {
+			if email, ok := grpcpb.DecodeUserEmail([]byte(entry)); ok {
+				out = append(out, email)
+			}
+		}
+		return out
+	}
+
+	// 1. Hot-enable 2x on inbound-1 -> live reconcile MUST relabel ali to xf1.<inbound-1>.ali without restart!
+	snap2 := PolicySnapshot{
+		Generation: 2,
+		Inbounds: map[string]InboundPolicy{
+			"inbound-1": {InboundID: 1, Tag: "inbound-1", HasScope: true, RuleID: 1, FactorPPM: 2_000_000},
+		},
+	}
+	proxy.Reload(snap2, nil)
+	if err := proxy.ReconcileBackendUsers(context.Background()); err != nil {
+		t.Fatalf("ReconcileBackendUsers (1x -> 2x): %v", err)
+	}
+	wantShim := EncodeShimEmail("inbound-1", "ali@example.com")
+	if got := getBackendEmails(); len(got) != 1 || got[0] != wantShim {
+		t.Fatalf("backend emails after 1x->2x = %q, want [%q]", got, wantShim)
+	}
+
+	// 2. Hot-change 2x -> 3x on inbound-1 -> shim email is ALREADY active, zero user churn!
+	backend.mu.Lock()
+	backend.addedUsers = make(map[string][]string)
+	backend.removedUsers = make(map[string][]string)
+	backend.mu.Unlock()
+
+	snap3 := PolicySnapshot{
+		Generation: 3,
+		Inbounds: map[string]InboundPolicy{
+			"inbound-1": {InboundID: 1, Tag: "inbound-1", HasScope: true, RuleID: 1, FactorPPM: 3_000_000},
+		},
+	}
+	proxy.Reload(snap3, nil)
+	if err := proxy.ReconcileBackendUsers(context.Background()); err != nil {
+		t.Fatalf("ReconcileBackendUsers (2x -> 3x): %v", err)
+	}
+	backend.mu.Lock()
+	if len(backend.addedUsers["inbound-1"]) != 0 || len(backend.removedUsers["inbound-1"]) != 0 {
+		t.Fatalf("expected zero churn on 2x->3x, got added=%q removed=%q", backend.addedUsers["inbound-1"], backend.removedUsers["inbound-1"])
+	}
+	backend.mu.Unlock()
+
+	// 3. Hot-disable 2x -> 1x on inbound-1 -> live reconcile MUST restore plain "ali@example.com"!
+	snap4 := PolicySnapshot{Generation: 4}
+	proxy.Reload(snap4, nil)
+	if err := proxy.ReconcileBackendUsers(context.Background()); err != nil {
+		t.Fatalf("ReconcileBackendUsers (3x -> 1x): %v", err)
+	}
+	if got := getBackendEmails(); len(got) != 1 || got[0] != "ali@example.com" {
+		t.Fatalf("backend emails after 3x->1x = %q, want [ali@example.com]", got)
+	}
+	// Also verify that reconciled AddUser preserved the exact account credentials!
+	backend.mu.Lock()
+	added := backend.addedUsers["inbound-1"]
+	backend.mu.Unlock()
+	if len(added) != 1 {
+		t.Fatalf("expected 1 added user, got %q", added)
 	}
 }

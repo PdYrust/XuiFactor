@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -16,16 +17,16 @@ import (
 )
 
 type WrapperConfig struct {
-	RealBinary   string
-	Args         []string
-	BackendSock  string
-	RuntimeDir   string
-	PolicyPath   string
-	PolicyStore  *PolicyStore
-	Snapshot     PolicySnapshot
-	Stdout       io.Writer
-	Stderr       io.Writer
-	OnChildStart func(pid int)
+	RealBinary    string
+	Args          []string
+	BackendListen string
+	RuntimeDir    string
+	PolicyPath    string
+	PolicyStore   *PolicyStore
+	Snapshot      PolicySnapshot
+	Stdout        io.Writer
+	Stderr        io.Writer
+	OnChildStart  func(pid int)
 }
 
 // IsServerInvocation reports whether args ask Xray to run its proxy server
@@ -145,23 +146,20 @@ func RunWrapper(ctx context.Context, cfg WrapperConfig) error {
 
 	runtimeDir := cfg.RuntimeDir
 	if runtimeDir == "" {
-		if cfg.BackendSock != "" {
-			runtimeDir = filepath.Dir(cfg.BackendSock)
-		} else {
-			runtimeDir = DefaultRuntimeDir
-		}
+		runtimeDir = DefaultRuntimeDir
 	}
 	if err := os.MkdirAll(runtimeDir, 0o755); err != nil {
 		return fmt.Errorf("create shim runtime dir: %w", err)
 	}
-	_ = os.Chmod(runtimeDir, 0o755)
 
-	backendSock := cfg.BackendSock
-	if backendSock == "" {
-		backendSock = filepath.Join(runtimeDir, fmt.Sprintf("xray-api-%d.sock", os.Getpid()))
+	backendListen := cfg.BackendListen
+	if backendListen == "" {
+		ln, err := reserveFreeLoopbackPort()
+		if err != nil {
+			return fmt.Errorf("reserve private xray api port: %w", err)
+		}
+		backendListen = ln
 	}
-	_ = os.Remove(backendSock)
-	_ = os.Remove(backendSock + ".lock")
 
 	var pStore *PolicyStore
 	snap := cfg.Snapshot
@@ -176,7 +174,7 @@ func RunWrapper(ctx context.Context, cfg WrapperConfig) error {
 		}
 	}
 
-	rewritten, err := RewriteConfig(rawConfig, snap, backendSock)
+	rewritten, err := RewriteConfig(rawConfig, snap, backendListen)
 	if err != nil {
 		return fmt.Errorf("rewrite xray config: %w", err)
 	}
@@ -188,8 +186,6 @@ func RunWrapper(ctx context.Context, cfg WrapperConfig) error {
 	tmpPath := tmpFile.Name()
 	defer func() {
 		_ = os.Remove(tmpPath)
-		_ = os.Remove(backendSock)
-		_ = os.Remove(backendSock + ".lock")
 	}()
 	if err := tmpFile.Chmod(0o600); err != nil {
 		_ = tmpFile.Close()
@@ -205,6 +201,19 @@ func RunWrapper(ctx context.Context, cfg WrapperConfig) error {
 
 	runCtx, stopSignals := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT)
 	defer stopSignals()
+
+	// Start frontend listener BEFORE launching real Xray so 3x-ui never sees
+	// ECONNREFUSED on 127.0.0.1:<apiPort> while Xray initializes!
+	proxy, err := StartProxy(runCtx, ProxyConfig{
+		FrontendListen: rewritten.FrontendListen,
+		BackendNetwork: rewritten.BackendNetwork,
+		BackendAddress: rewritten.BackendAddress,
+		Snapshot:       snap,
+	})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = proxy.Close() }()
 
 	childArgs := replaceConfigPath(cfg.Args, tmpPath)
 	child := exec.Command(cfg.RealBinary, childArgs...)
@@ -222,32 +231,23 @@ func RunWrapper(ctx context.Context, cfg WrapperConfig) error {
 		childDone <- child.Wait()
 	}()
 
-	proxy, err := StartProxy(runCtx, ProxyConfig{
-		FrontendListen: rewritten.FrontendListen,
-		BackendNetwork: rewritten.BackendNetwork,
-		BackendAddress: rewritten.BackendAddress,
-		Snapshot:       snap,
-	})
-	if err != nil {
-		_ = child.Process.Signal(syscall.SIGTERM)
-		select {
-		case <-childDone:
-		case <-time.After(3 * time.Second):
-			_ = child.Process.Kill()
-			<-childDone
-		}
-		if runCtx.Err() != nil {
-			return nil
-		}
-		return err
-	}
-	defer func() { _ = proxy.Close() }()
-
 	if pStore != nil {
 		go WatchPolicy(runCtx, pStore, 250*time.Millisecond, func(next PolicySnapshot) {
 			proxy.Reload(next, nil)
+			// Brief settle window so Xray opens its private backend gRPC port
+			// when policy changed right at boot, then live-relabel existing users.
+			reconcileCtx, cancel := context.WithTimeout(runCtx, 5*time.Second)
+			defer cancel()
+			_ = proxy.ReconcileBackendUsers(reconcileCtx)
 		})
 	}
+	// Also reconcile once right after Xray boots in case policy updated while
+	// Xray was starting up before WatchPolicy saw a second change.
+	go func() {
+		reconcileCtx, cancel := context.WithTimeout(runCtx, 5*time.Second)
+		defer cancel()
+		_ = proxy.ReconcileBackendUsers(reconcileCtx)
+	}()
 
 	select {
 	case childErr := <-childDone:
@@ -262,6 +262,16 @@ func RunWrapper(ctx context.Context, cfg WrapperConfig) error {
 		}
 		return nil
 	}
+}
+
+func reserveFreeLoopbackPort() (string, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", err
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	return addr, nil
 }
 
 func runConfigTest(ctx context.Context, cfg WrapperConfig) error {

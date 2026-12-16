@@ -169,17 +169,20 @@ func TestProxyAddInboundAndLiveAddRemoveUser(t *testing.T) {
 }
 
 func TestConfigRejectsOversizedOrInvalidInputs(t *testing.T) {
-	if _, err := RewriteConfig(nil, PolicySnapshot{}, "/run/x.sock"); err == nil {
+	if _, err := RewriteConfig(nil, PolicySnapshot{}, "127.0.0.1:10085"); err == nil {
 		t.Fatalf("expected error on empty config")
 	}
-	if _, err := RewriteConfig([]byte(`{"api":{"tag":"api"}}`), PolicySnapshot{}, "relative.sock"); err == nil {
-		t.Fatalf("expected error on relative backend socket path")
+	if _, err := RewriteConfig([]byte(`{"api":{"tag":"api"}}`), PolicySnapshot{}, "0.0.0.0:10085"); err == nil {
+		t.Fatalf("expected error on non-loopback backend listen address")
+	}
+	if _, err := RewriteConfig([]byte(`{"api":{"tag":"api"}}`), PolicySnapshot{}, "/run/x.sock"); err == nil {
+		t.Fatalf("expected error on unix socket path instead of loopback tcp")
 	}
 	big := bytes.Repeat([]byte("a"), maxConfigBytes+1)
-	if _, err := RewriteConfig(big, PolicySnapshot{}, "/run/x.sock"); err == nil {
+	if _, err := RewriteConfig(big, PolicySnapshot{}, "127.0.0.1:10085"); err == nil {
 		t.Fatalf("expected error on oversized config")
 	}
-	if _, err := RewriteConfig([]byte(`{}`), PolicySnapshot{}, "/run/x.sock"); err == nil {
+	if _, err := RewriteConfig([]byte(`{}`), PolicySnapshot{}, "127.0.0.1:10085"); err == nil {
 		t.Fatalf("expected error when api section is missing")
 	}
 }

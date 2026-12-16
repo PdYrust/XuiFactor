@@ -117,7 +117,7 @@ func WatchPolicy(ctx context.Context, store *PolicyStore, interval time.Duration
 	var lastGen int64 = -1
 	load := func() {
 		snap, err := store.Load()
-		if err != nil {
+		if err != nil || snap.Generation == 0 {
 			return
 		}
 		if snap.Generation != lastGen {

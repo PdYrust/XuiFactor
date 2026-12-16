@@ -80,7 +80,12 @@ func TestRewriteConfigSeparatesMultiInboundEmailsAndPreservesUnknownFields(t *te
 		},
 	}
 
-	rewritten, err := RewriteConfig(raw, snap, "/run/xui-factor/xray-api.sock")
+	backendListen, err := reserveFreeLoopbackPort()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rewritten, err := RewriteConfig(raw, snap, backendListen)
 	if err != nil {
 		t.Fatalf("RewriteConfig: %v", err)
 	}
@@ -95,21 +100,21 @@ func TestRewriteConfigSeparatesMultiInboundEmailsAndPreservesUnknownFields(t *te
 		t.Fatalf("unmarshal rewritten config: %v", err)
 	}
 
-	// API listen moved to backend unix socket; dokodemo port unchanged (62789) so shim listens on 62789.
+	// API listen moved to private loopback backend port; dokodemo port unchanged (62789) so shim listens on 62789.
 	var apiObj struct {
 		Listen string `json:"listen"`
 	}
 	if err := json.Unmarshal(doc["api"], &apiObj); err != nil {
 		t.Fatalf("unmarshal api: %v", err)
 	}
-	if apiObj.Listen != "/run/xui-factor/xray-api.sock,0600" {
-		t.Fatalf("api.listen = %q, want backend unix socket with 0600 perm", apiObj.Listen)
+	if apiObj.Listen != backendListen {
+		t.Fatalf("api.listen = %q, want %q", apiObj.Listen, backendListen)
 	}
 	if rewritten.FrontendListen != "127.0.0.1:62789" {
 		t.Fatalf("FrontendListen = %q, want 127.0.0.1:62789", rewritten.FrontendListen)
 	}
-	if rewritten.BackendNetwork != "unix" || rewritten.BackendAddress != "/run/xui-factor/xray-api.sock" {
-		t.Fatalf("backend = %s:%s, want unix:/run/xui-factor/xray-api.sock", rewritten.BackendNetwork, rewritten.BackendAddress)
+	if rewritten.BackendNetwork != "tcp" || rewritten.BackendAddress != backendListen {
+		t.Fatalf("backend = %s:%s, want tcp:%s", rewritten.BackendNetwork, rewritten.BackendAddress, backendListen)
 	}
 
 	// Outbounds preserved verbatim, and the api dokodemo inbound was removed from

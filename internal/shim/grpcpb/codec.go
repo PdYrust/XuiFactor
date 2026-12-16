@@ -284,6 +284,168 @@ func EncodeRemoveUserAny(email string) (*anypb.Any, error) {
 	return EncodeAnyRaw("xray.app.proxyman.command.RemoveUserOperation", opWire)
 }
 
+// DecodedUser carries the fields of xray.core.common.protocol.User needed for
+// live in-place relabeling via AddUserOperation without losing credentials.
+type DecodedUser struct {
+	Level        uint32
+	Email        string
+	AccountType  string
+	AccountValue []byte
+}
+
+// DecodeInboundUsers parses repeated xray.core.common.protocol.User entries
+// from a serialized GetInboundUserResponse payload.
+func DecodeInboundUsers(data []byte) ([]DecodedUser, error) {
+	var users []DecodedUser
+	for len(data) > 0 {
+		num, typ, n := protowire.ConsumeTag(data)
+		if n < 0 {
+			return nil, protowire.ParseError(n)
+		}
+		data = data[n:]
+		if num == 1 && typ == protowire.BytesType {
+			b, m := protowire.ConsumeBytes(data)
+			if m < 0 {
+				return nil, protowire.ParseError(m)
+			}
+			u, err := decodeUserWire(b)
+			if err != nil {
+				return nil, err
+			}
+			users = append(users, u)
+			data = data[m:]
+			continue
+		}
+		var err error
+		data, err = skipUnknownField(data, num, typ)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return users, nil
+}
+
+func decodeUserWire(data []byte) (DecodedUser, error) {
+	var u DecodedUser
+	for len(data) > 0 {
+		num, typ, n := protowire.ConsumeTag(data)
+		if n < 0 {
+			return DecodedUser{}, protowire.ParseError(n)
+		}
+		data = data[n:]
+		switch {
+		case num == 1 && typ == protowire.VarintType:
+			v, m := protowire.ConsumeVarint(data)
+			if m < 0 {
+				return DecodedUser{}, protowire.ParseError(m)
+			}
+			u.Level = uint32(v)
+			data = data[m:]
+		case num == 2 && typ == protowire.BytesType:
+			s, m := protowire.ConsumeString(data)
+			if m < 0 {
+				return DecodedUser{}, protowire.ParseError(m)
+			}
+			u.Email = s
+			data = data[m:]
+		case num == 3 && typ == protowire.BytesType:
+			tmBytes, m := protowire.ConsumeBytes(data)
+			if m < 0 {
+				return DecodedUser{}, protowire.ParseError(m)
+			}
+			data = data[m:]
+			for len(tmBytes) > 0 {
+				tn, tt, tnRead := protowire.ConsumeTag(tmBytes)
+				if tnRead < 0 {
+					return DecodedUser{}, protowire.ParseError(tnRead)
+				}
+				tmBytes = tmBytes[tnRead:]
+				if tn == 1 && tt == protowire.BytesType {
+					s, sm := protowire.ConsumeString(tmBytes)
+					if sm < 0 {
+						return DecodedUser{}, protowire.ParseError(sm)
+					}
+					u.AccountType = s
+					tmBytes = tmBytes[sm:]
+				} else if tn == 2 && tt == protowire.BytesType {
+					vb, vm := protowire.ConsumeBytes(tmBytes)
+					if vm < 0 {
+						return DecodedUser{}, protowire.ParseError(vm)
+					}
+					u.AccountValue = append([]byte(nil), vb...)
+					tmBytes = tmBytes[vm:]
+				} else {
+					var err error
+					tmBytes, err = skipUnknownField(tmBytes, tn, tt)
+					if err != nil {
+						return DecodedUser{}, err
+					}
+				}
+			}
+		default:
+			var err error
+			data, err = skipUnknownField(data, num, typ)
+			if err != nil {
+				return DecodedUser{}, err
+			}
+		}
+	}
+	return u, nil
+}
+
+// EncodeAddUserWithAccountAny constructs an AddUserOperation Any carrying a full
+// User message including its TypedMessage Account credentials.
+func EncodeAddUserWithAccountAny(email string, level uint32, accountType string, accountValue []byte) (*anypb.Any, error) {
+	var userWire []byte
+	userWire = appendInt64Field(userWire, 1, int64(level))
+	userWire = appendStringField(userWire, 2, email)
+	if accountType != "" || len(accountValue) > 0 {
+		var tmWire []byte
+		tmWire = appendStringField(tmWire, 1, accountType)
+		tmWire = appendBytesField(tmWire, 2, accountValue)
+		userWire = appendBytesField(userWire, 3, tmWire)
+	}
+	opWire := appendBytesField(nil, 1, userWire)
+	return EncodeAnyRaw("xray.app.proxyman.command.AddUserOperation", opWire)
+}
+
+// DecodeListInboundTags extracts inbound tags from a serialized
+// ListInboundsResponse (field 1: repeated InboundHandlerConfig -> field 1: tag).
+func DecodeListInboundTags(data []byte) []string {
+	var tags []string
+	for len(data) > 0 {
+		num, typ, n := protowire.ConsumeTag(data)
+		if n < 0 {
+			return tags
+		}
+		data = data[n:]
+		if num == 1 && typ == protowire.BytesType {
+			b, m := protowire.ConsumeBytes(data)
+			if m < 0 {
+				return tags
+			}
+			if tag := extractTagFromHandlerConfig(b); tag != "" {
+				tags = append(tags, tag)
+			}
+			data = data[m:]
+			continue
+		}
+		var err error
+		data, err = skipUnknownField(data, num, typ)
+		if err != nil {
+			return tags
+		}
+	}
+	return tags
+}
+
+// EncodeListInboundsTagsOnlyAny builds a ListInboundsRequest with isOnlyTags=true.
+func EncodeListInboundsTagsOnlyAny() *RawBytes {
+	var dst []byte
+	dst = appendBoolField(dst, 1, true)
+	return &RawBytes{Data: dst}
+}
+
 // DecodeInboundUserEmails extracts all User.email values from a GetInboundUserResponse payload.
 func DecodeInboundUserEmails(data []byte) []string {
 	var emails []string
