@@ -679,7 +679,14 @@ func (r *Runner) tickClient(
 		}
 	}
 
-	if noNewTraffic {
+	attachedNodeIDs := make(map[int64]bool)
+	for _, ref := range refs {
+		if ref.NodeID != nil && *ref.NodeID > 0 {
+			attachedNodeIDs[*ref.NodeID] = true
+		}
+	}
+
+	if noNewTraffic && !nodesNeedSync(validTargets, liveNodes, attachedNodeIDs, allSavedNodes) {
 		return targetResult{Active: hasApplyRule, Missing: missingCount}, nil
 	}
 
@@ -707,12 +714,6 @@ func (r *Runner) tickClient(
 		baselined = 1
 	}
 
-	attachedNodeIDs := make(map[int64]bool)
-	for _, ref := range refs {
-		if ref.NodeID != nil && *ref.NodeID > 0 {
-			attachedNodeIDs[*ref.NodeID] = true
-		}
-	}
 	for _, target := range validTargets {
 		rem := remsByRule[target.Client.RuleID]
 		if err := tx.UpdateRuleClientBaseline(ctx, store.RuleClient{
@@ -842,6 +843,34 @@ func targetsHaveSavedNodes(targets []store.ActiveRuleClient, all map[store.RuleC
 			if key.RuleID == t.Client.RuleID && key.TrafficID == t.Client.TrafficID {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+func nodesNeedSync(targets []store.ActiveRuleClient, liveNodes map[int64]store.NodeClientTraffic, attachedNodeIDs map[int64]bool, all map[store.RuleClientNodeKey]store.RuleClientNode) bool {
+	for _, t := range targets {
+		savedCount := 0
+		for key, saved := range all {
+			if key.RuleID != t.Client.RuleID || key.TrafficID != t.Client.TrafficID {
+				continue
+			}
+			savedCount++
+			live, hasLive := liveNodes[key.NodeID]
+			if !hasLive || !attachedNodeIDs[key.NodeID] || live.Up != saved.LastUp || live.Down != saved.LastDown {
+				return true
+			}
+		}
+		for nid := range liveNodes {
+			if !attachedNodeIDs[nid] {
+				continue
+			}
+			if _, ok := all[store.RuleClientNodeKey{RuleID: t.Client.RuleID, TrafficID: t.Client.TrafficID, NodeID: nid}]; !ok {
+				return true
+			}
+		}
+		if savedCount > 0 && len(liveNodes) == 0 {
+			return true
 		}
 	}
 	return false

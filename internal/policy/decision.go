@@ -269,13 +269,24 @@ func decideHost(client store.ClientTraffic, nodeID *int64, inboundIDs []int64, t
 
 	first := perInbound[0]
 	uniform := true
+	var firstNonNilTarget *store.ActiveRuleClient
+	for _, d := range perInbound {
+		if d.Target != nil {
+			firstNonNilTarget = d.Target
+			break
+		}
+	}
 	for i := 1; i < len(perInbound); i++ {
-		if perInbound[i].SourceType != first.SourceType || perInbound[i].FactorPPM != first.FactorPPM || perInbound[i].SourceRuleID != first.SourceRuleID {
+		sameTargetPresence := (perInbound[i].Target == nil) == (first.Target == nil) || first.SourceType == SourceUserOverride
+		if perInbound[i].SourceType != first.SourceType || perInbound[i].FactorPPM != first.FactorPPM || !sameTargetPresence {
 			uniform = false
 			break
 		}
 	}
 	if uniform {
+		if first.Target == nil && firstNonNilTarget != nil && first.SourceType == SourceUserOverride {
+			first.Target = firstNonNilTarget
+		}
 		// Merge suppressed targets across inbounds so every losing rule on this host refreshes.
 		suppressed := make([]store.ActiveRuleClient, 0, len(first.Suppressed))
 		seen := make(map[materializedTargetKey]struct{}, len(first.Suppressed))

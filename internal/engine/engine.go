@@ -70,19 +70,9 @@ func (s *Service) Enable(ctx context.Context, req EnableRequest) (store.Rule, er
 			return describeSelectorError("find client", err)
 		}
 
-		conflict, err := tx.ConflictingRuleForScopeClient(ctx, client.ID, req.InboundID, nil, 0, store.StateActive, store.StatePaused)
+		conflict, err := tx.ConflictingRuleForSingleClient(ctx, client.ID, req.InboundID, 0, store.StateActive, store.StatePaused)
 		if err != nil {
 			return err
-		}
-		if req.InboundID != nil {
-			nodeID, err := tx.InboundHostNodeID(ctx, *req.InboundID)
-			if err != nil {
-				return err
-			}
-			conflict, err = tx.ConflictingRuleForScopeClient(ctx, client.ID, req.InboundID, nodeID, 0, store.StateActive, store.StatePaused)
-			if err != nil {
-				return err
-			}
 		}
 		if conflict != nil {
 			return store.ConflictError("active rule %d already targets traffic id %d", conflict.ID, client.ID)

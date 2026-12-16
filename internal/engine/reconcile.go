@@ -286,25 +286,12 @@ func reconcileSingleRule(ctx context.Context, tx *store.Tx, rule store.Rule, sco
 	}
 
 	ruleInb := rule.ScopeInboundID()
-	var ruleNodeID *int64
-	if ruleInb != nil {
-		ruleNodeID, err = tx.InboundHostNodeID(ctx, *ruleInb)
-		if err != nil {
-			return ReconcileResult{}, err
-		}
-	}
-	if conflict, err := tx.ConflictingRuleForScopeClient(ctx, current.ID, ruleInb, ruleNodeID, rule.ID, store.StateActive); err != nil {
+	if conflict, err := tx.ConflictingScopeForSingleClient(ctx, current.ID, ruleInb, rule.ID, store.StateActive); err != nil {
 		return ReconcileResult{}, err
 	} else if conflict != nil {
-		hasScope, err := tx.RuleHasScope(ctx, conflict.ID)
-		if err != nil {
-			return ReconcileResult{}, err
-		}
-		if hasScope {
-			result, orphanErr := orphanRule(ctx, tx, rule, now, dryRun, fmt.Sprintf("traffic id %d already has active scope rule %d", current.ID, conflict.ID))
-			result.Conflicts = 1
-			return result, orphanErr
-		}
+		result, orphanErr := orphanRule(ctx, tx, rule, now, dryRun, fmt.Sprintf("traffic id %d already has active scope rule %d", current.ID, conflict.ID))
+		result.Conflicts = 1
+		return result, orphanErr
 	}
 
 	if repaired {

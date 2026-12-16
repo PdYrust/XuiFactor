@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"sort"
+	"strings"
 )
 
 func (tx *Tx) inboundHasNodeID(ctx context.Context) (bool, error) {
@@ -167,7 +168,7 @@ func (tx *Tx) ListNodeClientTraffics(ctx context.Context, email string) (map[int
 		return map[int64]NodeClientTraffic{}, nil
 	}
 	rows, err := tx.QueryContext(ctx, `
-		SELECT node_id, up, down
+		SELECT node_id, COALESCE(up, 0), COALESCE(down, 0)
 		FROM node_client_traffics
 		WHERE email = ?
 		ORDER BY node_id
@@ -332,69 +333,185 @@ func (tx *Tx) CopyRuleClientNodes(ctx context.Context, fromRuleID, toRuleID, tra
 	return err
 }
 
-func sameNodeID(a, b *int64) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
-}
-
-// ConflictingRuleForScopeClient returns another rule in states that overlaps
-// the same host scope (or globally targets trafficID). Inbound scopes on
-// distinct nodes do not conflict with each other.
-func (tx *Tx) ConflictingRuleForScopeClient(ctx context.Context, trafficID int64, inboundID *int64, nodeID *int64, exceptRuleID int64, states ...string) (*Rule, error) {
+// ConflictingRuleForScopeClient returns another rule in states that conflicts
+// with a scope targeting inboundID. Global scopes conflict with other global
+// scopes and unscoped single-user rules; inbound scopes coexist with global
+// scopes, other inbound scopes, and single-user rules on other inbounds so
+// per-host precedence and multi_inbound_policy resolve them during ticks.
+func (tx *Tx) ConflictingRuleForScopeClient(ctx context.Context, trafficID int64, inboundID *int64, _ *int64, exceptRuleID int64, states ...string) (*Rule, error) {
 	if len(states) == 0 {
 		return nil, nil
 	}
-	rules, err := tx.RulesForTrafficInStates(ctx, trafficID, states...)
+	placeholders := make([]string, 0, len(states))
+	args := []any{trafficID, exceptRuleID}
+	for _, state := range states {
+		placeholders = append(placeholders, "?")
+		args = append(args, state)
+	}
+	query := `
+		SELECT r.id, COALESCE(r.name, ''), COALESCE(r.inbound_id, 0), r.email, r.factor_ppm, r.state,
+			r.created_at, r.updated_at, r.activated_at, r.paused_at, r.disabled_at,
+			s.rule_id, s.inbound_id
+		FROM xui_factor_rules r
+		INNER JOIN xui_factor_rule_clients rc ON rc.rule_id = r.id
+		LEFT JOIN xui_factor_scopes s ON s.rule_id = r.id
+		WHERE rc.traffic_id = ?
+			AND r.id <> ?
+			AND r.state IN (` + strings.Join(placeholders, ",") + `)
+		ORDER BY r.id`
+
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
-	var nodeByInbound map[int64]*int64
-	loadNode := func(ibID int64) (*int64, error) {
-		if nodeByInbound == nil {
-			refs, err := tx.ListAllClientInboundRefs(ctx)
+	defer rows.Close()
+
+	for rows.Next() {
+		var candidate Rule
+		var scopeRuleID, scopeInboundID, activatedAt, pausedAt, disabledAt sql.NullInt64
+		if err := rows.Scan(
+			&candidate.ID,
+			&candidate.Name,
+			&candidate.InboundID,
+			&candidate.Email,
+			&candidate.FactorPPM,
+			&candidate.State,
+			&candidate.CreatedAt,
+			&candidate.UpdatedAt,
+			&activatedAt,
+			&pausedAt,
+			&disabledAt,
+			&scopeRuleID,
+			&scopeInboundID,
+		); err != nil {
+			return nil, err
+		}
+		candidate.ActivatedAt = nullablePtr(activatedAt)
+		candidate.PausedAt = nullablePtr(pausedAt)
+		candidate.DisabledAt = nullablePtr(disabledAt)
+
+		if inboundID == nil {
+			if !scopeRuleID.Valid && candidate.InboundID > 0 {
+				continue
+			}
+			if scopeRuleID.Valid && scopeInboundID.Valid {
+				continue
+			}
+			return &candidate, nil
+		}
+		if !scopeRuleID.Valid {
+			if candidate.InboundID == 0 || candidate.InboundID == *inboundID {
+				return &candidate, nil
+			}
+			member, err := tx.ClientIsInboundMember(ctx, candidate.Email, candidate.InboundID)
 			if err != nil {
 				return nil, err
 			}
-			nodeByInbound = make(map[int64]*int64)
-			for _, list := range refs {
-				for _, ref := range list {
-					nodeByInbound[ref.InboundID] = ref.NodeID
-				}
+			if !member {
+				return &candidate, nil
 			}
-		}
-		return nodeByInbound[ibID], nil
-	}
-
-	for i := range rules {
-		candidate := rules[i]
-		if candidate.ID == exceptRuleID {
 			continue
 		}
-		// Determine the candidate's inbound restriction: global scopes and
-		// single-user rules without an inbound_id overlap every host scope.
-		var candidateInbound *int64
-		if candidate.Scope != nil {
-			candidateInbound = candidate.Scope.InboundID
-		} else if candidate.InboundID > 0 {
-			candidateInbound = &candidate.InboundID
-		}
-		if candidateInbound == nil || inboundID == nil {
-			return &candidate, nil
-		}
-		if *candidateInbound == *inboundID {
-			return &candidate, nil
-		}
-		otherNode, err := loadNode(*candidateInbound)
-		if err != nil {
-			return nil, err
-		}
-		if sameNodeID(otherNode, nodeID) {
+		if scopeInboundID.Valid && scopeInboundID.Int64 == *inboundID {
 			return &candidate, nil
 		}
 	}
-	return nil, nil
+	return nil, rows.Err()
+}
+
+// ConflictingRuleForSingleClient returns another rule in states that conflicts
+// with creating a single-user rule targeting ruleInboundID.
+func (tx *Tx) ConflictingRuleForSingleClient(ctx context.Context, trafficID int64, ruleInboundID *int64, exceptRuleID int64, states ...string) (*Rule, error) {
+	return tx.conflictingForSingleClient(ctx, trafficID, ruleInboundID, exceptRuleID, true, states...)
+}
+
+// ConflictingScopeForSingleClient returns an active scope in states that
+// supersedes a single-user rule targeting ruleInboundID.
+func (tx *Tx) ConflictingScopeForSingleClient(ctx context.Context, trafficID int64, ruleInboundID *int64, exceptRuleID int64, states ...string) (*Rule, error) {
+	return tx.conflictingForSingleClient(ctx, trafficID, ruleInboundID, exceptRuleID, false, states...)
+}
+
+func (tx *Tx) conflictingForSingleClient(ctx context.Context, trafficID int64, ruleInboundID *int64, exceptRuleID int64, includeSingles bool, states ...string) (*Rule, error) {
+	if len(states) == 0 {
+		return nil, nil
+	}
+	placeholders := make([]string, 0, len(states))
+	args := []any{trafficID, exceptRuleID}
+	for _, state := range states {
+		placeholders = append(placeholders, "?")
+		args = append(args, state)
+	}
+	query := `
+		SELECT r.id, COALESCE(r.name, ''), COALESCE(r.inbound_id, 0), r.email, r.factor_ppm, r.state,
+			r.created_at, r.updated_at, r.activated_at, r.paused_at, r.disabled_at,
+			s.rule_id, s.inbound_id
+		FROM xui_factor_rules r
+		INNER JOIN xui_factor_rule_clients rc ON rc.rule_id = r.id
+		LEFT JOIN xui_factor_scopes s ON s.rule_id = r.id
+		WHERE rc.traffic_id = ?
+			AND r.id <> ?
+			AND r.state IN (` + strings.Join(placeholders, ",") + `)
+		ORDER BY r.id`
+
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var candidate Rule
+		var scopeRuleID, scopeInboundID, activatedAt, pausedAt, disabledAt sql.NullInt64
+		if err := rows.Scan(
+			&candidate.ID,
+			&candidate.Name,
+			&candidate.InboundID,
+			&candidate.Email,
+			&candidate.FactorPPM,
+			&candidate.State,
+			&candidate.CreatedAt,
+			&candidate.UpdatedAt,
+			&activatedAt,
+			&pausedAt,
+			&disabledAt,
+			&scopeRuleID,
+			&scopeInboundID,
+		); err != nil {
+			return nil, err
+		}
+		candidate.ActivatedAt = nullablePtr(activatedAt)
+		candidate.PausedAt = nullablePtr(pausedAt)
+		candidate.DisabledAt = nullablePtr(disabledAt)
+
+		if !scopeRuleID.Valid {
+			if !includeSingles {
+				continue
+			}
+			if ruleInboundID == nil {
+				return &candidate, nil
+			}
+			if candidate.InboundID == 0 || candidate.InboundID == *ruleInboundID {
+				return &candidate, nil
+			}
+			continue
+		}
+		if ruleInboundID == nil {
+			if !scopeInboundID.Valid {
+				return &candidate, nil
+			}
+			continue
+		}
+		if !scopeInboundID.Valid {
+			if includeSingles || ruleInboundID != nil {
+				continue
+			}
+			return &candidate, nil
+		}
+		if scopeInboundID.Int64 == *ruleInboundID {
+			return &candidate, nil
+		}
+	}
+	return nil, rows.Err()
 }
 
 // seedActiveRuleClientNodes seeds node baselines once when upgrading an

@@ -861,7 +861,6 @@ func TestInboundScopeEffectiveDecisionWinsOverGlobalScope(t *testing.T) {
 		t.Fatalf("enable inbound scope: %v", err)
 	}
 	inboundRuleID := scopeRuleIDForInbound(t, h.dbPath, inboundID)
-	insertScopeRuleClient(t, h.dbPath, inboundRuleID, 1)
 	setCounters(t, h.dbPath, 1, 110, 220)
 
 	result, err := h.runner.Tick(ctx)
