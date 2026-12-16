@@ -22,7 +22,7 @@ XuiFactor applies temporary traffic factors to 3x-ui client counters as a sideca
 
 Disabling a rule keeps previously factored traffic results. Future traffic after disabling is counted normally.
 
-With 3x-ui master and node panels, install XuiFactor on the master only. The master already adds node traffic to its counters, so it factors local and node traffic once; on a panel managed by a master, ticks are refused to prevent double factoring.
+With 3x-ui master and node panels, install XuiFactor on the master only. The master already adds node traffic to its counters, so XuiFactor separates local traffic and each node's `node_client_traffics` deltas to apply per-node inbound factors independently without cross-node leakage. On a single host where one client belongs to multiple inbounds with different factors, XuiFactor protects the client under `multi_inbound_policy` (`skip` by default, or `min`/`max`). On a panel managed by a master, ticks are refused to prevent double factoring.
 
 For server operation workflows, see [docs/OPERATIONS.md](docs/OPERATIONS.md).
 
@@ -31,8 +31,8 @@ For server operation workflows, see [docs/OPERATIONS.md](docs/OPERATIONS.md).
 Install from a release package:
 
 ```sh
-tar -xzf xui-factor_v0.6.1_linux_amd64.tar.gz
-cd xui-factor_v0.6.1_linux_amd64
+tar -xzf xui-factor_v0.6.2_linux_amd64.tar.gz
+cd xui-factor_v0.6.2_linux_amd64
 sudo ./scripts/install.sh
 ```
 

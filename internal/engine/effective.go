@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/PdYrust/XuiFactor/internal/policy"
 	"github.com/PdYrust/XuiFactor/internal/store"
@@ -12,18 +13,21 @@ import (
 const DefaultClientStatusLimit = 50
 
 type ExplainRequest struct {
-	Email     string
-	InboundID *int64
+	Email              string
+	InboundID          *int64
+	MultiInboundPolicy string
 }
 
 type ExplainResult struct {
-	Client   store.ClientTraffic
-	Decision policy.Decision
-	Baseline *store.RuleClient
+	Client     store.ClientTraffic
+	HostNodeID *int64
+	Decision   policy.Decision
+	Baseline   *store.RuleClient
 }
 
 type EffectiveStatusRequest struct {
-	InboundID *int64
+	InboundID          *int64
+	MultiInboundPolicy string
 }
 
 type EffectiveStatusResult struct {
@@ -34,11 +38,13 @@ type EffectiveStatusResult struct {
 	EffectiveFactoredClients int
 	ExcludedClients          int
 	OverriddenClients        int
+	AmbiguousClients         int
 }
 
 type ClientStatusRequest struct {
-	InboundID *int64
-	Limit     int
+	InboundID          *int64
+	Limit              int
+	MultiInboundPolicy string
 }
 
 type ClientStatusResult struct {
@@ -67,11 +73,29 @@ func (s *Service) Explain(ctx context.Context, req ExplainRequest) (ExplainResul
 		if err != nil {
 			return describeSelectorError("find client", err)
 		}
-		decision, err := effectiveDecisionForClient(ctx, tx, client)
+		targets, excludes, overrides, err := effectiveInputs(ctx, tx)
+		if err != nil {
+			return err
+		}
+		refs, err := tx.ListClientInboundRefs(ctx, client.Email)
+		if err != nil {
+			return err
+		}
+		var hostNodeID *int64
+		if req.InboundID != nil {
+			for _, ref := range refs {
+				if ref.InboundID == *req.InboundID {
+					hostNodeID = ref.NodeID
+					break
+				}
+			}
+		}
+		decision, err := decideClientForHost(client, refs, hostNodeID, req.InboundID != nil, targets, excludes, overrides, req.MultiInboundPolicy)
 		if err != nil {
 			return err
 		}
 		result.Client = client
+		result.HostNodeID = hostNodeID
 		result.Decision = decision
 		if decision.Target != nil {
 			baseline := decision.Target.Client
@@ -95,7 +119,10 @@ func (s *Service) EffectiveStatus(ctx context.Context, req EffectiveStatusReques
 	if err != nil {
 		return EffectiveStatusResult{}, err
 	}
-	clients, err := s.ClientStatus(ctx, ClientStatusRequest{InboundID: req.InboundID})
+	clients, err := s.ClientStatus(ctx, ClientStatusRequest{
+		InboundID:          req.InboundID,
+		MultiInboundPolicy: req.MultiInboundPolicy,
+	})
 	if err != nil {
 		return EffectiveStatusResult{}, err
 	}
@@ -111,6 +138,9 @@ func (s *Service) EffectiveStatus(ctx context.Context, req EffectiveStatusReques
 		}
 	}
 	for _, client := range clients.Clients {
+		if isAmbiguousSkipped(client.Decision) {
+			result.AmbiguousClients++
+		}
 		switch client.Decision.SourceType {
 		case policy.SourceExclude:
 			result.ExcludedClients++
@@ -147,10 +177,25 @@ func (s *Service) ClientStatus(ctx context.Context, req ClientStatusRequest) (Cl
 		if err != nil {
 			return err
 		}
+		allRefs, err := tx.ListAllClientInboundRefs(ctx)
+		if err != nil {
+			return err
+		}
 		result.Truncated = truncated
 		result.Clients = make([]ClientEffectiveDecision, 0, len(clients))
 		for _, client := range clients {
-			decision, err := decideLoadedClient(client, targets, excludes, overrides)
+			refs := allRefs[client.ID]
+			var hostNodeID *int64
+			filterByHost := req.InboundID != nil
+			if filterByHost {
+				for _, ref := range refs {
+					if ref.InboundID == *req.InboundID {
+						hostNodeID = ref.NodeID
+						break
+					}
+				}
+			}
+			decision, err := decideClientForHost(client, refs, hostNodeID, filterByHost, targets, excludes, overrides, req.MultiInboundPolicy)
 			if err != nil {
 				return err
 			}
@@ -164,12 +209,54 @@ func (s *Service) ClientStatus(ctx context.Context, req ClientStatusRequest) (Cl
 	return result, err
 }
 
-func effectiveDecisionForClient(ctx context.Context, tx *store.Tx, client store.ClientTraffic) (policy.Decision, error) {
-	targets, excludes, overrides, err := effectiveInputs(ctx, tx)
+func decideClientForHost(client store.ClientTraffic, refs []store.ClientInboundRef, hostNodeID *int64, filterByHost bool, targets []store.ActiveRuleClient, excludes []store.ExcludePolicy, overrides []store.OverridePolicy, multiInboundPolicy string) (policy.Decision, error) {
+	validTargets := validTargetsForClient(client, targets)
+	if len(validTargets) == 0 && len(excludes) == 0 && len(overrides) == 0 {
+		return policy.Decision{
+			TrafficID:  client.ID,
+			InboundID:  client.InboundID,
+			Email:      client.Email,
+			SourceType: policy.SourceNone,
+			FactorPPM:  0,
+			Reason:     "no active matching rule, scope, override, or exclude",
+		}, nil
+	}
+	hosts, err := policy.DecideClientByHost(client, refs, validTargets, excludes, overrides, multiInboundPolicy)
 	if err != nil {
 		return policy.Decision{}, err
 	}
-	return decideLoadedClient(client, targets, excludes, overrides)
+	if filterByHost {
+		for _, h := range hosts {
+			if sameHostNode(h.NodeID, hostNodeID) {
+				return h.Decision, nil
+			}
+		}
+	}
+	for _, h := range hosts {
+		if isAmbiguousSkipped(h.Decision) {
+			return h.Decision, nil
+		}
+	}
+	for _, h := range hosts {
+		if h.Decision.Target != nil {
+			return h.Decision, nil
+		}
+	}
+	return hosts[0].Decision, nil
+}
+
+func sameHostNode(a, b *int64) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func isAmbiguousSkipped(decision policy.Decision) bool {
+	if decision.Conflict == nil {
+		return false
+	}
+	return decision.SourceType == policy.SourceNone
 }
 
 func effectiveInputs(ctx context.Context, tx *store.Tx) ([]store.ActiveRuleClient, []store.ExcludePolicy, []store.OverridePolicy, error) {
@@ -259,6 +346,29 @@ func scopeMatchesInbound(scope *store.Scope, inboundID *int64) bool {
 }
 
 func ExplainResultText(result ExplainResult) string {
+	if result.Decision.Conflict != nil {
+		host := "local"
+		if result.Decision.Conflict.NodeID != nil {
+			host = fmt.Sprintf("node %d", *result.Decision.Conflict.NodeID)
+		}
+		parts := make([]string, 0, len(result.Decision.Conflict.Inbounds))
+		for _, ib := range result.Decision.Conflict.Inbounds {
+			if ib.FactorPPM <= 0 {
+				parts = append(parts, fmt.Sprintf("inbound %d (factor 1)", ib.InboundID))
+			} else {
+				parts = append(parts, fmt.Sprintf("inbound %d (factor %s)", ib.InboundID, FormatFactor(ib.FactorPPM)))
+			}
+		}
+		detail := strings.Join(parts, ", ")
+		if result.Decision.SourceType == policy.SourceNone {
+			return fmt.Sprintf("multi-inbound conflict on %s (%s); skipped under multi_inbound_policy=%s", host, detail, result.Decision.Conflict.Policy)
+		}
+		return fmt.Sprintf("multi-inbound conflict on %s (%s); using factor %s under multi_inbound_policy=%s", host, detail, FormatFactor(result.Decision.FactorPPM), result.Decision.Conflict.Policy)
+	}
+	hostPrefix := ""
+	if result.HostNodeID != nil {
+		hostPrefix = fmt.Sprintf(" on node %d", *result.HostNodeID)
+	}
 	switch result.Decision.SourceType {
 	case policy.SourceExclude:
 		return "future traffic is not factored while exclude is active"
@@ -266,9 +376,9 @@ func ExplainResultText(result ExplainResult) string {
 		if result.Decision.Target == nil {
 			return "override is active but no active rule or scope currently targets this client"
 		}
-		return fmt.Sprintf("future traffic uses factor %s", FormatFactor(result.Decision.FactorPPM))
+		return fmt.Sprintf("future traffic%s uses factor %s", hostPrefix, FormatFactor(result.Decision.FactorPPM))
 	case policy.SourceSingleRule, policy.SourceInboundScope, policy.SourceGlobalScope, policy.SourceSnapshot:
-		return fmt.Sprintf("future traffic uses factor %s", FormatFactor(result.Decision.FactorPPM))
+		return fmt.Sprintf("future traffic%s uses factor %s", hostPrefix, FormatFactor(result.Decision.FactorPPM))
 	default:
 		return "no active matching rule, scope, override, or exclude"
 	}

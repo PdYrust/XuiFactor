@@ -186,7 +186,7 @@ func TestDatabaseFlagSelectsSQLiteBackend(t *testing.T) {
 }
 
 func TestReleaseMetadata(t *testing.T) {
-	const release = "0.6.1"
+	const release = "0.6.2"
 	version := strings.TrimSpace(readRepoFile(t, "VERSION"))
 	if version != release {
 		t.Fatalf("expected VERSION to be %s, got %q", release, version)

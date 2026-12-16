@@ -2,6 +2,19 @@
 
 All notable changes to XuiFactor are documented in this file.
 
+## v0.6.2 - Stable
+
+### Added
+
+- Per-node traffic attribution on 3x-ui master panels using `inbounds.node_id` and `node_client_traffics`. Inbound scopes and inbound-scoped single-user rules on distinct nodes no longer conflict with each other and factor each node's delta (and local Master traffic) independently without cross-node leakage.
+- `xui_factor_rule_client_nodes` metadata table storing per-node baselines and fractional remainders, with automatic one-time baseline seeding on upgrade and cleanup pruning.
+- `multi_inbound_policy` configuration option (`skip` by default, `min`, or `max`) for clients shared across multiple inbounds with different effective factors on the same physical host. Under `skip`, conflicting multi-inbound clients are protected from unintended factoring and reported clearly by `doctor`, `status`, `explain`, `report`, and `audit`.
+
+### Changed
+
+- `explain`, `status --clients`, `status --effective`, and `report` evaluate decisions per physical host (`local` or `node <id>`), showing exact per-node factors and reporting multi-inbound conflicts clearly.
+- Release metadata, package examples, and workflow defaults updated to v0.6.2.
+
 ## v0.6.1 - Stable
 
 ### Added

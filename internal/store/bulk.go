@@ -119,6 +119,13 @@ func (tx *Tx) RefreshRuleClientBaselinesCount(ctx context.Context, ruleID, now i
 		`, c.InboundID, c.Email, c.Up, c.Down, now, ruleID, c.ID); err != nil {
 			return 0, err
 		}
+		nodes, err := tx.SnapshotClientNodes(ctx, c.Email, now)
+		if err != nil {
+			return 0, err
+		}
+		if err := tx.ReplaceRuleClientNodes(ctx, ruleID, c.ID, nodes); err != nil {
+			return 0, err
+		}
 	}
 	return len(clients), nil
 }

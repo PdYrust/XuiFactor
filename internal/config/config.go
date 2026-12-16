@@ -24,6 +24,10 @@ const (
 	BackendAuto     = "auto"
 	BackendSQLite   = "sqlite"
 	BackendPostgres = "postgres"
+
+	MultiInboundSkip = "skip"
+	MultiInboundMin  = "min"
+	MultiInboundMax  = "max"
 )
 
 type Config struct {
@@ -40,6 +44,7 @@ type Config struct {
 	DisabledRuleRetention time.Duration
 	AuditRetention        time.Duration
 	FactorOnManagedNode   bool
+	MultiInboundPolicy    string
 }
 
 type fileConfig struct {
@@ -56,6 +61,7 @@ type fileConfig struct {
 	DisabledRuleRetention string `json:"disabled_rule_retention"`
 	AuditRetention        string `json:"audit_retention"`
 	FactorOnManagedNode   *bool  `json:"factor_on_managed_node"`
+	MultiInboundPolicy    string `json:"multi_inbound_policy"`
 }
 
 func Defaults() Config {
@@ -71,6 +77,7 @@ func Defaults() Config {
 		MissingClientGrace:    DefaultMissingClientGrace,
 		DisabledRuleRetention: DefaultDisabledRuleRetention,
 		AuditRetention:        DefaultAuditRetention,
+		MultiInboundPolicy:    MultiInboundSkip,
 	}
 }
 
@@ -286,6 +293,13 @@ func Load(path string) (Config, error) {
 	if raw.FactorOnManagedNode != nil {
 		cfg.FactorOnManagedNode = *raw.FactorOnManagedNode
 	}
+	if strings.TrimSpace(raw.MultiInboundPolicy) != "" {
+		normalized, ok := normalizeMultiInboundPolicy(raw.MultiInboundPolicy)
+		if !ok {
+			return Config{}, fmt.Errorf("invalid multi_inbound_policy %q: use skip, min, or max", raw.MultiInboundPolicy)
+		}
+		cfg.MultiInboundPolicy = normalized
+	}
 	if strings.TrimSpace(raw.MissingClientGrace) != "" {
 		d, err := parseDuration(strings.TrimSpace(raw.MissingClientGrace))
 		if err != nil {
@@ -349,7 +363,23 @@ func (c Config) Validate() error {
 	if c.AuditRetention <= 0 {
 		return errors.New("audit_retention must be positive")
 	}
+	if _, ok := normalizeMultiInboundPolicy(c.MultiInboundPolicy); !ok {
+		return fmt.Errorf("invalid multi_inbound_policy %q: use skip, min, or max", c.MultiInboundPolicy)
+	}
 	return nil
+}
+
+func normalizeMultiInboundPolicy(value string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "", MultiInboundSkip:
+		return MultiInboundSkip, true
+	case MultiInboundMin:
+		return MultiInboundMin, true
+	case MultiInboundMax:
+		return MultiInboundMax, true
+	default:
+		return "", false
+	}
 }
 
 func parseDuration(value string) (time.Duration, error) {

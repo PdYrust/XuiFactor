@@ -8,8 +8,9 @@ import (
 )
 
 type ReportRequest struct {
-	InboundID  *int64
-	IncludeAll bool
+	InboundID          *int64
+	IncludeAll         bool
+	MultiInboundPolicy string
 }
 
 type ReportResult struct {
@@ -25,6 +26,7 @@ type ReportResult struct {
 	EffectiveFactoredClients int
 	ExcludedClients          int
 	OverriddenClients        int
+	AmbiguousClients         int
 	NoFactorClients          int
 	TotalActiveRuleClients   int
 	TrafficImpact            store.TrafficImpact
@@ -40,7 +42,10 @@ func (s *Service) Report(ctx context.Context, req ReportRequest) (ReportResult, 
 		return result, nil
 	}
 
-	effective, err := s.EffectiveStatus(ctx, EffectiveStatusRequest{InboundID: req.InboundID})
+	effective, err := s.EffectiveStatus(ctx, EffectiveStatusRequest{
+		InboundID:          req.InboundID,
+		MultiInboundPolicy: req.MultiInboundPolicy,
+	})
 	if err != nil {
 		return ReportResult{}, err
 	}
@@ -49,6 +54,7 @@ func (s *Service) Report(ctx context.Context, req ReportRequest) (ReportResult, 
 	result.EffectiveFactoredClients = effective.EffectiveFactoredClients
 	result.ExcludedClients = effective.ExcludedClients
 	result.OverriddenClients = effective.OverriddenClients
+	result.AmbiguousClients = effective.AmbiguousClients
 
 	rules := effective.Rules
 	if req.IncludeAll {
@@ -78,7 +84,10 @@ func (s *Service) Report(ctx context.Context, req ReportRequest) (ReportResult, 
 		}
 	}
 
-	clients, err := s.ClientStatus(ctx, ClientStatusRequest{InboundID: req.InboundID})
+	clients, err := s.ClientStatus(ctx, ClientStatusRequest{
+		InboundID:          req.InboundID,
+		MultiInboundPolicy: req.MultiInboundPolicy,
+	})
 	if err != nil {
 		return ReportResult{}, err
 	}

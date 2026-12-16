@@ -25,8 +25,10 @@ type Store struct {
 }
 
 type Tx struct {
-	conn   *sql.Conn
-	driver string
+	conn                 *sql.Conn
+	driver               string
+	hasInboundNodeID     *bool
+	hasNodeClientTraffic *bool
 }
 
 func Open(ctx context.Context, path string, busyTimeout time.Duration) (*Store, error) {
@@ -326,6 +328,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 		if err := tx.backfillMetadataIdentity(ctx); err != nil {
 			return fmt.Errorf("run metadata migration: %w", err)
 		}
+		if err := tx.seedActiveRuleClientNodes(ctx, now); err != nil {
+			return fmt.Errorf("run metadata migration: %w", err)
+		}
 		for _, stmt := range migrationIndexStatements {
 			if _, err := tx.ExecContext(ctx, stmt); err != nil {
 				return fmt.Errorf("run metadata migration: %w", err)
@@ -479,7 +484,11 @@ func (s *Store) WithImmediateTx(ctx context.Context, fn func(*Tx) error) (err er
 		}
 	}()
 
-	if err := fn(&Tx{conn: conn, driver: s.driver}); err != nil {
+	tx := &Tx{
+		conn:   conn,
+		driver: s.driver,
+	}
+	if err := fn(tx); err != nil {
 		return err
 	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
@@ -506,7 +515,11 @@ func (s *Store) WithReadTx(ctx context.Context, fn func(*Tx) error) (err error) 
 		}
 	}()
 
-	if err := fn(&Tx{conn: conn, driver: s.driver}); err != nil {
+	tx := &Tx{
+		conn:   conn,
+		driver: s.driver,
+	}
+	if err := fn(tx); err != nil {
 		return err
 	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {

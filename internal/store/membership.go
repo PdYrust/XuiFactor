@@ -89,6 +89,9 @@ func (tx *Tx) RelinkRuleClientByEmail(ctx context.Context, ruleID, trafficID, no
 	if err != nil {
 		return RuleClient{}, err
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM xui_factor_rule_client_nodes WHERE rule_id = ? AND traffic_id = ?`, ruleID, trafficID); err != nil {
+		return RuleClient{}, err
+	}
 	result, err := tx.ExecContext(ctx, `
 		UPDATE xui_factor_rule_clients
 		SET traffic_id = ?, inbound_id = ?, last_up = ?, last_down = ?,
@@ -108,6 +111,13 @@ func (tx *Tx) RelinkRuleClientByEmail(ctx context.Context, ruleID, trafficID, no
 	}
 	if affected != 1 {
 		return RuleClient{}, ErrConflict
+	}
+	nodes, err := tx.SnapshotClientNodes(ctx, current.Email, now)
+	if err != nil {
+		return RuleClient{}, err
+	}
+	if err := tx.ReplaceRuleClientNodes(ctx, ruleID, current.ID, nodes); err != nil {
+		return RuleClient{}, err
 	}
 	return tx.RuleClient(ctx, ruleID, current.ID)
 }

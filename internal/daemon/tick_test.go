@@ -972,7 +972,7 @@ func TestExcludePolicySurvivesInboundPointerDrift(t *testing.T) {
 	h := newTickHarness(t, []testTraffic{{id: 1, inboundID: 1, email: "user@example.com", up: 100, down: 200}})
 	defer h.store.Close()
 
-	if _, err := h.engine.EnableAll(ctx, engine.EnableAllRequest{Factor: "2", InboundID: &inboundID}); err != nil {
+	if _, err := h.engine.EnableAll(ctx, engine.EnableAllRequest{Factor: "2"}); err != nil {
 		t.Fatalf("enable all: %v", err)
 	}
 	if _, err := h.engine.Exclude(ctx, engine.ExcludeRequest{Email: "user@example.com", InboundID: &inboundID}); err != nil {
@@ -1442,6 +1442,254 @@ func TestTickDefersDuringSQLitePanelMaintenance(t *testing.T) {
 		t.Fatalf("result = %#v, want deferred delta applied after maintenance", result)
 	}
 	assertCounters(t, h.dbPath, 1, 120, 240)
+}
+
+func newNodeTickHarness(t *testing.T) (tickHarness, *sql.DB) {
+	t.Helper()
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "x-ui.db")
+	db := openTickDB(t, dbPath)
+	execTickSQL(t, db, `CREATE TABLE inbounds (id INTEGER PRIMARY KEY, node_id INTEGER)`)
+	execTickSQL(t, db, `CREATE TABLE clients (id INTEGER PRIMARY KEY, email TEXT)`)
+	execTickSQL(t, db, `CREATE TABLE client_inbounds (client_id INTEGER NOT NULL, inbound_id INTEGER NOT NULL, PRIMARY KEY(client_id, inbound_id))`)
+	execTickSQL(t, db, `CREATE TABLE client_traffics (
+		id INTEGER PRIMARY KEY,
+		inbound_id INTEGER,
+		enable numeric,
+		email TEXT UNIQUE,
+		up INTEGER,
+		down INTEGER,
+		expiry_time INTEGER,
+		total INTEGER,
+		reset INTEGER,
+		last_online INTEGER
+	)`)
+	execTickSQL(t, db, `CREATE TABLE node_client_traffics (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		node_id INTEGER NOT NULL,
+		email TEXT NOT NULL,
+		up INTEGER NOT NULL DEFAULT 0,
+		down INTEGER NOT NULL DEFAULT 0,
+		UNIQUE(node_id, email)
+	)`)
+	execTickSQL(t, db, `INSERT INTO inbounds(id, node_id) VALUES(1, NULL), (2, NULL), (10, 1), (20, 2)`)
+	execTickSQL(t, db, `INSERT INTO clients(id, email) VALUES(1, 'ali@example.com')`)
+	execTickSQL(t, db, `INSERT INTO client_inbounds(client_id, inbound_id) VALUES(1, 1), (1, 10), (1, 20)`)
+	execTickSQL(t, db, `INSERT INTO client_traffics(id, inbound_id, enable, email, up, down, expiry_time, total, reset, last_online)
+		VALUES(1, 10, 1, 'ali@example.com', 1000, 1000, 0, 0, 0, 0)`)
+	execTickSQL(t, db, `INSERT INTO node_client_traffics(node_id, email, up, down) VALUES(1, 'ali@example.com', 300, 400), (2, 'ali@example.com', 200, 100)`)
+
+	cfg := config.Defaults()
+	cfg.DatabasePath = dbPath
+	cfg.BusyTimeout = time.Second
+	cfg.PollInterval = time.Second
+	cfg.AutoCleanup = false
+
+	st, err := store.Open(ctx, dbPath, cfg.BusyTimeout)
+	if err != nil {
+		db.Close()
+		t.Fatalf("open store: %v", err)
+	}
+	if err := st.EnsureReady(ctx); err != nil {
+		st.Close()
+		db.Close()
+		t.Fatalf("ensure ready: %v", err)
+	}
+	now := func() time.Time { return time.Unix(1_700_000_000, 0) }
+	return tickHarness{
+		runner: NewWithClock(st, cfg, nil, nil, now),
+		engine: engine.NewWithClock(st, now),
+		store:  st,
+		dbPath: dbPath,
+	}, db
+}
+
+func TestTickAppliesPerNodeFactorsIndependentlyForSharedEmail(t *testing.T) {
+	ctx := context.Background()
+	h, db := newNodeTickHarness(t)
+	defer db.Close()
+	defer h.store.Close()
+
+	// Local inbound 1: no factor. Node 1 (inbound 10): factor 2. Node 2 (inbound 20): factor 3.
+	ib10, ib20 := int64(10), int64(20)
+	if _, err := h.engine.EnableAll(ctx, engine.EnableAllRequest{Factor: "2", InboundID: &ib10}); err != nil {
+		t.Fatalf("enable node 1 scope: %v", err)
+	}
+	if _, err := h.engine.EnableAll(ctx, engine.EnableAllRequest{Factor: "3", InboundID: &ib20}); err != nil {
+		t.Fatalf("enable node 2 scope: %v", err)
+	}
+
+	// New traffic: +50/+50 on local, +100/+200 on node 1, +10/+20 on node 2.
+	execTickSQL(t, db, `UPDATE node_client_traffics SET up = 400, down = 600 WHERE node_id = 1 AND email = 'ali@example.com'`)
+	execTickSQL(t, db, `UPDATE node_client_traffics SET up = 210, down = 120 WHERE node_id = 2 AND email = 'ali@example.com'`)
+	execTickSQL(t, db, `UPDATE client_traffics SET up = 1160, down = 1270 WHERE id = 1`)
+
+	result, err := h.runner.Tick(ctx)
+	if err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+	if result.Applied != 1 {
+		t.Fatalf("applied = %d, want 1", result.Applied)
+	}
+	// Expected extra: node 1 (+100/+200) + node 2 (+20/+40) + local (0/0) = (+120/+240).
+	assertCounters(t, h.dbPath, 1, 1280, 1510)
+
+	// Next tick: only local (+10/+10) and node 1 (+20/+20) move; node 2 stays idle.
+	execTickSQL(t, db, `UPDATE node_client_traffics SET up = 420, down = 620 WHERE node_id = 1 AND email = 'ali@example.com'`)
+	execTickSQL(t, db, `UPDATE client_traffics SET up = 1310, down = 1540 WHERE id = 1`)
+	result, err = h.runner.Tick(ctx)
+	if err != nil {
+		t.Fatalf("second tick: %v", err)
+	}
+	if result.Applied != 1 {
+		t.Fatalf("second applied = %d, want 1", result.Applied)
+	}
+	assertCounters(t, h.dbPath, 1, 1330, 1560)
+}
+
+func TestTickAppliesFactorOnlyToFactoredNodeWhenOtherNodeHasNoScope(t *testing.T) {
+	ctx := context.Background()
+	h, db := newNodeTickHarness(t)
+	defer db.Close()
+	defer h.store.Close()
+
+	// Only Node 1 (inbound 10) has a factor scope; Node 2 (inbound 20) has none.
+	ib10 := int64(10)
+	if _, err := h.engine.EnableAll(ctx, engine.EnableAllRequest{Factor: "2", InboundID: &ib10}); err != nil {
+		t.Fatalf("enable node 1 scope: %v", err)
+	}
+
+	execTickSQL(t, db, `UPDATE node_client_traffics SET up = 400, down = 600 WHERE node_id = 1 AND email = 'ali@example.com'`)
+	execTickSQL(t, db, `UPDATE node_client_traffics SET up = 700, down = 700 WHERE node_id = 2 AND email = 'ali@example.com'`)
+	execTickSQL(t, db, `UPDATE client_traffics SET up = 1600, down = 1800 WHERE id = 1`)
+
+	if _, err := h.runner.Tick(ctx); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+	// Only node 1 delta (+100/+200) gets factored (+100/+200 extra); node 2 (+500/+600) stays untouched.
+	assertCounters(t, h.dbPath, 1, 1700, 2000)
+}
+
+func TestTickSkipsMultiInboundConflictOnSameHostByDefaultAndHonorsMinMax(t *testing.T) {
+	ctx := context.Background()
+	h := newTickHarness(t, []testTraffic{
+		{id: 1, inboundID: 1, email: "reza@example.com", up: 100, down: 200},
+		{id: 2, inboundID: 1, email: "ali@example.com", up: 100, down: 200},
+	})
+	defer h.store.Close()
+
+	// Attach ali to inbound 2 on the same local host (no factor scope on inbound 2).
+	db := openTickDB(t, h.dbPath)
+	execTickSQL(t, db, `INSERT INTO client_inbounds(client_id, inbound_id) VALUES(2, 2)`)
+	db.Close()
+
+	ib1 := int64(1)
+	if _, err := h.engine.EnableAll(ctx, engine.EnableAllRequest{Factor: "2", InboundID: &ib1}); err != nil {
+		t.Fatalf("enable inbound 1 scope: %v", err)
+	}
+	setCounters(t, h.dbPath, 1, 110, 220)
+	setCounters(t, h.dbPath, 2, 110, 220)
+
+	// Default policy (skip): single-inbound reza gets 2x; multi-inbound ali is protected from wrong factoring.
+	result, err := h.runner.Tick(ctx)
+	if err != nil {
+		t.Fatalf("tick skip: %v", err)
+	}
+	if result.Applied != 1 {
+		t.Fatalf("applied = %d, want 1 (reza only)", result.Applied)
+	}
+	assertCounters(t, h.dbPath, 1, 120, 240)
+	assertCounters(t, h.dbPath, 2, 110, 220)
+	if got := countEvents(t, h.dbPath, store.EventScopeSkip); got != 1 {
+		t.Fatalf("conflict skip events = %d, want 1", got)
+	}
+
+	// Switching to max applies factor 2 to ali on subsequent traffic (+10/+10 delta -> +10/+10 extra -> 130/240).
+	h.runner.cfg.MultiInboundPolicy = config.MultiInboundMax
+	setCounters(t, h.dbPath, 2, 120, 230)
+	if _, err := h.runner.Tick(ctx); err != nil {
+		t.Fatalf("tick max: %v", err)
+	}
+	assertCounters(t, h.dbPath, 2, 130, 240)
+
+	// Switching to min protects ali because inbound 2 has no factor.
+	h.runner.cfg.MultiInboundPolicy = config.MultiInboundMin
+	setCounters(t, h.dbPath, 2, 140, 260)
+	if _, err := h.runner.Tick(ctx); err != nil {
+		t.Fatalf("tick min: %v", err)
+	}
+	assertCounters(t, h.dbPath, 2, 140, 260)
+}
+
+func TestTickHandlesNewNodeAndNodeReset(t *testing.T) {
+	ctx := context.Background()
+	h, db := newNodeTickHarness(t)
+	defer db.Close()
+	defer h.store.Close()
+
+	// Node 1 starts without a node_client_traffics row; traffic appears after enrollment.
+	execTickSQL(t, db, `DELETE FROM node_client_traffics WHERE node_id = 1`)
+	execTickSQL(t, db, `DELETE FROM client_inbounds WHERE inbound_id IN (1, 20)`)
+	ib10 := int64(10)
+	if _, err := h.engine.EnableAll(ctx, engine.EnableAllRequest{Factor: "2", InboundID: &ib10}); err != nil {
+		t.Fatalf("enable node 1: %v", err)
+	}
+
+	execTickSQL(t, db, `INSERT INTO node_client_traffics(node_id, email, up, down) VALUES(1, 'ali@example.com', 100, 200)`)
+	execTickSQL(t, db, `UPDATE client_traffics SET up = 1100, down = 1200 WHERE id = 1`)
+	if _, err := h.runner.Tick(ctx); err != nil {
+		t.Fatalf("tick new node: %v", err)
+	}
+	assertCounters(t, h.dbPath, 1, 1200, 1400)
+
+	// Node 1 resets while local advances slightly; delta restarts from the post-reset value.
+	execTickSQL(t, db, `INSERT INTO client_inbounds(client_id, inbound_id) VALUES(1, 1)`)
+	execTickSQL(t, db, `UPDATE node_client_traffics SET up = 50, down = 100 WHERE node_id = 1 AND email = 'ali@example.com'`)
+	execTickSQL(t, db, `UPDATE client_traffics SET up = 1350, down = 1600 WHERE id = 1`)
+	if _, err := h.runner.Tick(ctx); err != nil {
+		t.Fatalf("tick after node reset: %v", err)
+	}
+	// Node 1 post-reset delta is 50/100 (extra +50/+100); local delta is 100/100 (unfactored).
+	assertCounters(t, h.dbPath, 1, 1400, 1700)
+}
+
+func TestTickGlobalScopeOverriddenByInboundScopeOnOneNodeOnly(t *testing.T) {
+	ctx := context.Background()
+	h, db := newNodeTickHarness(t)
+	defer db.Close()
+	defer h.store.Close()
+
+	// Global scope factor 5, Node 1 scope factor 2. ali is on Node 1 and Node 2.
+	execTickSQL(t, db, `DELETE FROM client_inbounds WHERE inbound_id = 1`)
+	if _, err := h.engine.EnableAll(ctx, engine.EnableAllRequest{Factor: "5"}); err != nil {
+		t.Fatalf("enable global: %v", err)
+	}
+	ib10 := int64(10)
+	// Manually materialize inbound scope 10 alongside global scope to test per-node precedence.
+	now := int64(1_700_000_000)
+	res, err := db.Exec(`INSERT INTO xui_factor_rules(name, inbound_id, email, factor_ppm, state, created_at, updated_at, activated_at)
+		VALUES('', 10, '', 2000000, 'active', ?, ?, ?)`, now, now, now)
+	if err != nil {
+		t.Fatalf("insert inbound scope rule: %v", err)
+	}
+	ruleID, _ := res.LastInsertId()
+	execTickSQL(t, db, `INSERT INTO xui_factor_scopes(rule_id, inbound_id, limited_only, include_disabled_clients, once, created_at, updated_at)
+		VALUES(?, 10, 0, 0, 0, ?, ?)`, ruleID, now, now)
+	execTickSQL(t, db, `INSERT INTO xui_factor_rule_clients(rule_id, traffic_id, inbound_id, email, last_up, last_down, rem_up, rem_down, updated_at)
+		VALUES(?, 1, 10, 'ali@example.com', 1000, 1000, 0, 0, ?)`, ruleID, now)
+	execTickSQL(t, db, `INSERT INTO xui_factor_rule_client_nodes(rule_id, traffic_id, node_id, last_up, last_down, rem_up, rem_down, updated_at)
+		VALUES(?, 1, 1, 300, 400, 0, 0, ?)`, ruleID, now)
+	_ = ib10
+
+	// Node 1 moves +100/+200 (factor 2 -> extra +100/+200); Node 2 moves +10/+20 (factor 5 -> extra +40/+80).
+	execTickSQL(t, db, `UPDATE node_client_traffics SET up = 400, down = 600 WHERE node_id = 1 AND email = 'ali@example.com'`)
+	execTickSQL(t, db, `UPDATE node_client_traffics SET up = 210, down = 120 WHERE node_id = 2 AND email = 'ali@example.com'`)
+	execTickSQL(t, db, `UPDATE client_traffics SET up = 1110, down = 1220 WHERE id = 1`)
+
+	if _, err := h.runner.Tick(ctx); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+	assertCounters(t, h.dbPath, 1, 1250, 1500)
 }
 
 // setMasterPush records client usage pushed by a master, as the panel stores it

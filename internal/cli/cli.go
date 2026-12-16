@@ -332,6 +332,14 @@ func (a *App) runDoctor(ctx context.Context, opts commonOptions, args []string) 
 		out.Field("inactive excludes", excludeCounts.Inactive)
 		out.Field("active overrides", overrideCounts.Active)
 		out.Field("inactive overrides", overrideCounts.Inactive)
+		effective, err := engine.New(st).EffectiveStatus(ctx, engine.EffectiveStatusRequest{MultiInboundPolicy: cfg.MultiInboundPolicy})
+		if err != nil {
+			a.printError(err)
+			return 1
+		}
+		if effective.AmbiguousClients > 0 {
+			warnings = append(warnings, fmt.Sprintf("%d client(s) belong to multiple inbounds with different factors on the same host; skipped under multi_inbound_policy=%s", effective.AmbiguousClients, cfg.MultiInboundPolicy))
+		}
 	} else {
 		warnings = append(warnings, "rules unavailable: metadata tables are missing")
 	}
@@ -358,7 +366,7 @@ func (a *App) runStatus(ctx context.Context, opts commonOptions, args []string) 
 		return a.runClientStatus(ctx, opts, flags)
 	}
 
-	svc, st, err := a.openReadOnlyService(ctx, opts)
+	svc, st, cfg, err := a.openReadOnlyService(ctx, opts)
 	if err != nil {
 		a.printError(err)
 		return 1
@@ -403,7 +411,7 @@ func (a *App) runStatus(ctx context.Context, opts commonOptions, args []string) 
 			pausedRules++
 		}
 	}
-	effective, err := svc.EffectiveStatus(ctx, engine.EffectiveStatusRequest{})
+	effective, err := svc.EffectiveStatus(ctx, engine.EffectiveStatusRequest{MultiInboundPolicy: cfg.MultiInboundPolicy})
 	if err != nil {
 		a.printError(err)
 		return 1
@@ -470,14 +478,17 @@ func (a *App) runStatus(ctx context.Context, opts commonOptions, args []string) 
 }
 
 func (a *App) runEffectiveStatus(ctx context.Context, opts commonOptions, flags statusFlags) int {
-	svc, st, err := a.openReadOnlyService(ctx, opts)
+	svc, st, cfg, err := a.openReadOnlyService(ctx, opts)
 	if err != nil {
 		a.printError(err)
 		return 1
 	}
 	defer st.Close()
 
-	result, err := svc.EffectiveStatus(ctx, engine.EffectiveStatusRequest{InboundID: flags.inboundID})
+	result, err := svc.EffectiveStatus(ctx, engine.EffectiveStatusRequest{
+		InboundID:          flags.inboundID,
+		MultiInboundPolicy: cfg.MultiInboundPolicy,
+	})
 	if err != nil {
 		a.printError(err)
 		return 1
@@ -491,6 +502,9 @@ func (a *App) runEffectiveStatus(ctx context.Context, opts commonOptions, flags 
 	out.Field("effective factored clients", result.EffectiveFactoredClients)
 	out.Field("excluded clients", result.ExcludedClients)
 	out.Field("overridden clients", result.OverriddenClients)
+	if result.AmbiguousClients > 0 {
+		out.Field("ambiguous clients", result.AmbiguousClients)
+	}
 
 	scopes := make([]store.Rule, 0)
 	for _, rule := range result.Rules {
@@ -517,7 +531,7 @@ func (a *App) runEffectiveStatus(ctx context.Context, opts commonOptions, flags 
 }
 
 func (a *App) runClientStatus(ctx context.Context, opts commonOptions, flags statusFlags) int {
-	svc, st, err := a.openReadOnlyService(ctx, opts)
+	svc, st, cfg, err := a.openReadOnlyService(ctx, opts)
 	if err != nil {
 		a.printError(err)
 		return 1
@@ -528,7 +542,11 @@ func (a *App) runClientStatus(ctx context.Context, opts commonOptions, flags sta
 	if flags.inboundID == nil {
 		limit = engine.DefaultClientStatusLimit
 	}
-	result, err := svc.ClientStatus(ctx, engine.ClientStatusRequest{InboundID: flags.inboundID, Limit: limit})
+	result, err := svc.ClientStatus(ctx, engine.ClientStatusRequest{
+		InboundID:          flags.inboundID,
+		Limit:              limit,
+		MultiInboundPolicy: cfg.MultiInboundPolicy,
+	})
 	if err != nil {
 		a.printError(err)
 		return 1
@@ -556,14 +574,18 @@ func (a *App) runExplain(ctx context.Context, opts commonOptions, args []string)
 		a.printError(err)
 		return 2
 	}
-	svc, st, err := a.openReadOnlyService(ctx, opts)
+	svc, st, cfg, err := a.openReadOnlyService(ctx, opts)
 	if err != nil {
 		a.printError(err)
 		return 1
 	}
 	defer st.Close()
 
-	result, err := svc.Explain(ctx, engine.ExplainRequest{Email: flags.email, InboundID: flags.inboundID})
+	result, err := svc.Explain(ctx, engine.ExplainRequest{
+		Email:              flags.email,
+		InboundID:          flags.inboundID,
+		MultiInboundPolicy: cfg.MultiInboundPolicy,
+	})
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			a.printTargetError("client not found", flags.email, flags.inboundID, "factor status --clients --inbound-id ID")
@@ -766,7 +788,7 @@ func (a *App) runExcludes(ctx context.Context, opts commonOptions, args []string
 		a.printError(err)
 		return 2
 	}
-	svc, st, err := a.openReadOnlyService(ctx, opts)
+	svc, st, _, err := a.openReadOnlyService(ctx, opts)
 	if err != nil {
 		a.printError(err)
 		return 1
@@ -873,7 +895,7 @@ func (a *App) runOverrides(ctx context.Context, opts commonOptions, args []strin
 		a.printError(err)
 		return 2
 	}
-	svc, st, err := a.openReadOnlyService(ctx, opts)
+	svc, st, _, err := a.openReadOnlyService(ctx, opts)
 	if err != nil {
 		a.printError(err)
 		return 1
@@ -1015,7 +1037,11 @@ func (a *App) runReport(ctx context.Context, opts commonOptions, args []string) 
 		return 1
 	}
 	svc := engine.New(st)
-	result, err := svc.Report(ctx, engine.ReportRequest{InboundID: flags.inboundID, IncludeAll: flags.includeAll})
+	result, err := svc.Report(ctx, engine.ReportRequest{
+		InboundID:          flags.inboundID,
+		IncludeAll:         flags.includeAll,
+		MultiInboundPolicy: cfg.MultiInboundPolicy,
+	})
 	if err != nil {
 		a.printError(err)
 		return 1
@@ -1058,6 +1084,9 @@ func (a *App) runReport(ctx context.Context, opts commonOptions, args []string) 
 	out.Field("factored", result.EffectiveFactoredClients)
 	out.Field("excluded", result.ExcludedClients)
 	out.Field("overridden", result.OverriddenClients)
+	if result.AmbiguousClients > 0 {
+		out.Field("ambiguous", result.AmbiguousClients)
+	}
 	out.Field("no factor", result.NoFactorClients)
 	out.Field("active rule clients", result.TotalActiveRuleClients)
 
@@ -1079,7 +1108,7 @@ func (a *App) runAudit(ctx context.Context, opts commonOptions, args []string) i
 		return 2
 	}
 
-	svc, st, err := a.openReadOnlyService(ctx, opts)
+	svc, st, _, err := a.openReadOnlyService(ctx, opts)
 	if err != nil {
 		a.printError(err)
 		return 1
@@ -1496,20 +1525,20 @@ func (a *App) openService(ctx context.Context, opts commonOptions) (*engine.Serv
 	return engine.New(st), st, cfg, nil
 }
 
-func (a *App) openReadOnlyService(ctx context.Context, opts commonOptions) (*engine.Service, *store.Store, error) {
+func (a *App) openReadOnlyService(ctx context.Context, opts commonOptions) (*engine.Service, *store.Store, config.Config, error) {
 	cfg, err := loadConfig(opts)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, config.Config{}, err
 	}
 	st, err := openConfiguredStore(ctx, cfg, true)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, config.Config{}, err
 	}
 	if err := st.ValidateRequiredSchema(ctx); err != nil {
 		st.Close()
-		return nil, nil, err
+		return nil, nil, config.Config{}, err
 	}
-	return engine.New(st), st, nil
+	return engine.New(st), st, cfg, nil
 }
 
 func openConfiguredStore(ctx context.Context, cfg config.Config, readOnly bool) (*store.Store, error) {

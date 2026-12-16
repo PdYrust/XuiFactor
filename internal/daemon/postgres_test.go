@@ -51,8 +51,9 @@ func openPostgresTickStore(t *testing.T) (*sql.DB, *store.Store) {
 	t.Cleanup(func() { st.Close() })
 
 	for _, table := range []string{
+		"node_client_traffics",
 		"client_traffics", "client_inbounds", "clients", "inbounds",
-		"xui_factor_rule_clients", "xui_factor_rules", "xui_factor_scopes",
+		"xui_factor_rule_client_nodes", "xui_factor_rule_clients", "xui_factor_rules", "xui_factor_scopes",
 		"xui_factor_excludes", "xui_factor_overrides", "xui_factor_events", "xui_factor_meta",
 		"nodes", "client_global_traffics",
 	} {
@@ -245,5 +246,79 @@ func TestPostgresTickDefersDuringPanelMaintenance(t *testing.T) {
 	}
 	if up != 120 || down != 240 {
 		t.Fatalf("counters = up %d down %d, want 120/240", up, down)
+	}
+}
+
+func TestPostgresTickAppliesPerNodeFactorsAndProtectsSameHostConflicts(t *testing.T) {
+	ctx := context.Background()
+	raw, st := openPostgresTickStore(t)
+
+	for _, statement := range []string{
+		`ALTER TABLE inbounds ADD COLUMN node_id BIGINT`,
+		`INSERT INTO inbounds(id, node_id) VALUES(1, NULL), (10, 1), (20, 2)`,
+		`CREATE TABLE node_client_traffics (
+			id BIGSERIAL PRIMARY KEY,
+			node_id BIGINT NOT NULL,
+			email TEXT NOT NULL,
+			up BIGINT NOT NULL DEFAULT 0,
+			down BIGINT NOT NULL DEFAULT 0,
+			UNIQUE(node_id, email)
+		)`,
+		`INSERT INTO clients(id, email) VALUES(2, 'ali@example.com')`,
+		`INSERT INTO client_inbounds(client_id, inbound_id) VALUES(2, 1), (2, 10), (2, 20)`,
+		`INSERT INTO client_traffics(id, inbound_id, enable, email, up, down, expiry_time, total, reset, last_online)
+		 VALUES(2, 10, true, 'ali@example.com', 1000, 1000, 0, 0, 0, 0)`,
+		`INSERT INTO node_client_traffics(node_id, email, up, down) VALUES(1, 'user@example.com', 100, 200), (1, 'ali@example.com', 300, 400), (2, 'ali@example.com', 200, 100)`,
+	} {
+		if _, err := raw.ExecContext(ctx, statement); err != nil {
+			t.Fatalf("seed multi-node postgres: %v", err)
+		}
+	}
+
+	svc := engine.New(st)
+	ib10, ib20 := int64(10), int64(20)
+	if _, err := svc.EnableAll(ctx, engine.EnableAllRequest{Factor: "2", InboundID: &ib10}); err != nil {
+		t.Fatalf("enable node 1: %v", err)
+	}
+	if _, err := svc.EnableAll(ctx, engine.EnableAllRequest{Factor: "3", InboundID: &ib20}); err != nil {
+		t.Fatalf("enable node 2: %v", err)
+	}
+
+	// user@example.com moves +50/+50 on local (mixed inbounds -> skipped on local) and +20/+30 on node 1 (only inbound 10 -> 2x).
+	// ali@example.com moves +50/+50 on local (1x), +100/+200 on node 1 (2x), and +10/+20 on node 2 (3x).
+	for _, statement := range []string{
+		`UPDATE node_client_traffics SET up = 120, down = 230 WHERE node_id = 1 AND email = 'user@example.com'`,
+		`UPDATE client_traffics SET up = 170, down = 280 WHERE id = 1`,
+		`UPDATE node_client_traffics SET up = 400, down = 600 WHERE node_id = 1 AND email = 'ali@example.com'`,
+		`UPDATE node_client_traffics SET up = 210, down = 120 WHERE node_id = 2 AND email = 'ali@example.com'`,
+		`UPDATE client_traffics SET up = 1160, down = 1270 WHERE id = 2`,
+	} {
+		if _, err := raw.ExecContext(ctx, statement); err != nil {
+			t.Fatalf("advance counters: %v", err)
+		}
+	}
+
+	runner := NewWithClock(st, postgresTickConfig(), nil, nil, func() time.Time { return time.Unix(1_700_000_000, 0) })
+	result, err := runner.Tick(ctx)
+	if err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+	if result.Applied != 2 {
+		t.Fatalf("applied = %d, want 2", result.Applied)
+	}
+
+	var u1Up, u1Down, u2Up, u2Down int64
+	if err := raw.QueryRowContext(ctx, `SELECT up, down FROM client_traffics WHERE id = 1`).Scan(&u1Up, &u1Down); err != nil {
+		t.Fatalf("read user1 counters: %v", err)
+	}
+	// Only node 1 delta (+20/+30) gets factored (+20/+30 extra); local (+50/+50) stays untouched.
+	if u1Up != 190 || u1Down != 310 {
+		t.Fatalf("user1 counters = up %d down %d, want 190/310", u1Up, u1Down)
+	}
+	if err := raw.QueryRowContext(ctx, `SELECT up, down FROM client_traffics WHERE id = 2`).Scan(&u2Up, &u2Down); err != nil {
+		t.Fatalf("read ali counters: %v", err)
+	}
+	if u2Up != 1280 || u2Down != 1510 {
+		t.Fatalf("ali counters = up %d down %d, want 1280/1510", u2Up, u2Down)
 	}
 }

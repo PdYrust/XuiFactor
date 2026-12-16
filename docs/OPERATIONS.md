@@ -17,8 +17,8 @@ Repository: https://github.com/PdYrust/XuiFactor
 Download the release archive that matches the server architecture, then install from the extracted package:
 
 ```sh
-tar -xzf xui-factor_v0.6.1_linux_amd64.tar.gz
-cd xui-factor_v0.6.1_linux_amd64
+tar -xzf xui-factor_v0.6.2_linux_amd64.tar.gz
+cd xui-factor_v0.6.2_linux_amd64
 sudo ./scripts/install.sh
 ```
 
@@ -76,6 +76,14 @@ audit_retention: 30d
 ```
 
 `factor_on_managed_node` (default `false`) allows ticks on a panel managed by a 3x-ui master; see [Master and node panels](#17-master-and-node-panels).
+
+`multi_inbound_policy` controls how XuiFactor handles a client attached to multiple inbounds with different effective factors on the same physical host (local server or a single node):
+
+- `skip` (default): do not apply a factor on that host while inbounds disagree, protecting unfactored or lower-factor inbounds from inheriting another inbound's factor.
+- `min`: apply the lowest effective factor among the client's inbounds on that host (an inbound without a factor counts as `1`).
+- `max`: apply the highest effective factor among the client's inbounds on that host.
+
+An explicit `exclude` or `override` resolves ambiguity consistently across the host.
 
 ## 5. First health check
 
@@ -308,7 +316,7 @@ A tick error that repeats is logged once; `tick: recovered` is logged when ticks
 
 3x-ui 3.x can manage other panels as nodes. The master adds each node's counter deltas to its own `client_traffics` rows and pushes the combined usage back to the nodes, about every 30 seconds, for quota enforcement.
 
-Install XuiFactor on the master only. There it sees every client, including clients attached only to node inbounds, and factors local and node traffic once. `--inbound-id` and inbound scopes accept node inbounds by their id on the master. Nodes enforce quotas with the factored totals the master pushes. In a chain of panels, install XuiFactor on the top master.
+Install XuiFactor on the master only. There it sees every client, including clients attached only to node inbounds, and separates local Master traffic from each node's `node_client_traffics` deltas. `--inbound-id` and inbound scopes accept node inbounds by their id on the master; a client shared across distinct nodes receives each node's factor on that node's own traffic only, while clients attached to multiple inbounds with conflicting factors on the same host follow `multi_inbound_policy`. Nodes enforce quotas with the factored totals the master pushes. In a chain of panels, install XuiFactor on the top master.
 
 Running XuiFactor on a node as well would factor node traffic twice: once on the node, and again when the master adds the node's already factored delta. A panel counts as a managed node when a master pushed client usage to it within the last 24 hours. On such a panel ticks are refused with an error, and `doctor` reports `role: node` with `factoring: refused`.
 

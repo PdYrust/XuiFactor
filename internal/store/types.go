@@ -55,6 +55,28 @@ type ClientTraffic struct {
 	Total     int64
 }
 
+type ClientInboundRef struct {
+	InboundID int64
+	NodeID    *int64
+}
+
+type NodeClientTraffic struct {
+	NodeID int64
+	Up     int64
+	Down   int64
+}
+
+type RuleClientNode struct {
+	RuleID    int64
+	TrafficID int64
+	NodeID    int64
+	LastUp    int64
+	LastDown  int64
+	RemUp     int64
+	RemDown   int64
+	UpdatedAt int64
+}
+
 type Rule struct {
 	ID                   int64
 	Name                 string
@@ -70,6 +92,17 @@ type Rule struct {
 	ClientCount          int64
 	EffectiveClientCount int64
 	Scope                *Scope
+}
+
+func (r Rule) ScopeInboundID() *int64 {
+	if r.Scope != nil {
+		return r.Scope.InboundID
+	}
+	if r.InboundID > 0 {
+		v := r.InboundID
+		return &v
+	}
+	return nil
 }
 
 type Scope struct {

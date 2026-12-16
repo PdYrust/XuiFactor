@@ -196,6 +196,9 @@ func decisionMutatesTraffic(decision policy.Decision) bool {
 }
 
 func decisionState(decision policy.Decision) string {
+	if decision.Conflict != nil && decision.SourceType == policy.SourceNone {
+		return "ambiguous"
+	}
 	if decision.SourceType == policy.SourceNone {
 		return "none"
 	}

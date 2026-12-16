@@ -684,6 +684,333 @@ func TestSQLiteMaintenanceLockWorksWithFileURI(t *testing.T) {
 	}
 }
 
+// createNodeTestSchema mirrors a 3x-ui master panel: inbounds carry node_id and
+// node_client_traffics holds each node's reported counters per email.
+func createNodeTestSchema(t *testing.T, dbPath string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	execTestSQL(t, db, `CREATE TABLE inbounds (id INTEGER PRIMARY KEY, node_id INTEGER)`)
+	execTestSQL(t, db, `CREATE TABLE clients (
+		id INTEGER PRIMARY KEY,
+		email TEXT
+	)`)
+	execTestSQL(t, db, `CREATE TABLE client_inbounds (
+		client_id INTEGER NOT NULL,
+		inbound_id INTEGER NOT NULL,
+		PRIMARY KEY(client_id, inbound_id)
+	)`)
+	execTestSQL(t, db, `
+		CREATE TABLE client_traffics (
+			id INTEGER PRIMARY KEY,
+			inbound_id INTEGER,
+			enable numeric,
+			email TEXT UNIQUE,
+			up INTEGER,
+			down INTEGER,
+			expiry_time INTEGER,
+			total INTEGER,
+			reset INTEGER,
+			last_online INTEGER
+		)`)
+	execTestSQL(t, db, `CREATE TABLE node_client_traffics (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		node_id INTEGER NOT NULL,
+		email TEXT NOT NULL,
+		up INTEGER NOT NULL DEFAULT 0,
+		down INTEGER NOT NULL DEFAULT 0,
+		UNIQUE(node_id, email)
+	)`)
+	if err := db.Close(); err != nil {
+		t.Fatalf("close sqlite: %v", err)
+	}
+}
+
+func insertNodeTestClient(t *testing.T, dbPath string, clientID, trafficID int64, email string, up, down int64, inbounds ...int64) {
+	t.Helper()
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer db.Close()
+	execTestSQL(t, db, `INSERT INTO clients(id, email) VALUES(?, ?)`, clientID, email)
+	execTestSQL(t, db, `INSERT INTO client_traffics(id, inbound_id, enable, email, up, down, expiry_time, total, reset, last_online)
+		VALUES(?, ?, 1, ?, ?, ?, 0, 0, 0, 0)`, trafficID, inbounds[0], email, up, down)
+	for _, inboundID := range inbounds {
+		execTestSQL(t, db, `INSERT INTO client_inbounds(client_id, inbound_id) VALUES(?, ?)`, clientID, inboundID)
+	}
+}
+
+func setNodeTestCounter(t *testing.T, dbPath string, nodeID int64, email string, up, down int64) {
+	t.Helper()
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer db.Close()
+	execTestSQL(t, db, `INSERT INTO node_client_traffics(node_id, email, up, down) VALUES(?, ?, ?, ?)
+		ON CONFLICT(node_id, email) DO UPDATE SET up=excluded.up, down=excluded.down`, nodeID, email, up, down)
+}
+
+func TestListClientInboundRefsResolvesNodeIDs(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "x-ui.db")
+	createNodeTestSchema(t, dbPath)
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	execTestSQL(t, db, `INSERT INTO inbounds(id, node_id) VALUES(1, NULL), (10, 1), (20, 2)`)
+	db.Close()
+	insertNodeTestClient(t, dbPath, 1, 1, "ali@example.com", 1000, 1000, 1, 10, 20)
+
+	st, err := Open(ctx, dbPath, time.Second)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	var refs []ClientInboundRef
+	err = st.WithReadTx(ctx, func(tx *Tx) error {
+		var err error
+		refs, err = tx.ListClientInboundRefs(ctx, "ali@example.com")
+		return err
+	})
+	if err != nil {
+		t.Fatalf("list refs: %v", err)
+	}
+	want := []ClientInboundRef{{InboundID: 1}, {InboundID: 10, NodeID: ptrInt64(1)}, {InboundID: 20, NodeID: ptrInt64(2)}}
+	if len(refs) != len(want) {
+		t.Fatalf("refs = %#v, want %d entries", refs, len(want))
+	}
+	for i := range want {
+		if refs[i].InboundID != want[i].InboundID || !sameInt64Ptr(refs[i].NodeID, want[i].NodeID) {
+			t.Fatalf("refs[%d] = %#v, want %#v", i, refs[i], want[i])
+		}
+	}
+
+	// Panels without the node_id column (and rows without inbounds) resolve to local.
+	legacyPath := filepath.Join(t.TempDir(), "legacy.db")
+	createTestSchema(t, legacyPath)
+	legacyDB, err := sql.Open("sqlite", legacyPath)
+	if err != nil {
+		t.Fatalf("open legacy sqlite: %v", err)
+	}
+	execTestSQL(t, legacyDB, `INSERT INTO client_traffics(id, inbound_id, enable, email, up, down, expiry_time, total, reset, last_online)
+		VALUES(1, 1, 1, 'legacy@example.com', 0, 0, 0, 0, 0, 0)`)
+	execTestSQL(t, legacyDB, `INSERT INTO clients(id, email) VALUES(1, 'legacy@example.com')`)
+	execTestSQL(t, legacyDB, `INSERT INTO client_inbounds(client_id, inbound_id) VALUES(1, 1)`)
+	if err := legacyDB.Close(); err != nil {
+		t.Fatalf("close legacy sqlite: %v", err)
+	}
+	legacy, err := Open(ctx, legacyPath, time.Second)
+	if err != nil {
+		t.Fatalf("open legacy store: %v", err)
+	}
+	defer legacy.Close()
+	var legacyRefs []ClientInboundRef
+	err = legacy.WithReadTx(ctx, func(tx *Tx) error {
+		var err error
+		legacyRefs, err = tx.ListClientInboundRefs(ctx, "legacy@example.com")
+		return err
+	})
+	if err != nil {
+		t.Fatalf("list legacy refs: %v", err)
+	}
+	if len(legacyRefs) != 1 || legacyRefs[0].InboundID != 1 || legacyRefs[0].NodeID != nil {
+		t.Fatalf("legacy refs = %#v, want one local inbound", legacyRefs)
+	}
+}
+
+func TestListNodeClientTrafficsAndSnapshots(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "x-ui.db")
+	createNodeTestSchema(t, dbPath)
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	execTestSQL(t, db, `INSERT INTO inbounds(id, node_id) VALUES(1, NULL), (10, 1), (20, 2)`)
+	db.Close()
+	insertNodeTestClient(t, dbPath, 1, 1, "ali@example.com", 1000, 1000, 1, 10, 20)
+	setNodeTestCounter(t, dbPath, 1, "ali@example.com", 300, 400)
+	setNodeTestCounter(t, dbPath, 2, "ali@example.com", 200, 100)
+
+	st, err := Open(ctx, dbPath, time.Second)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+
+	err = st.WithImmediateTx(ctx, func(tx *Tx) error {
+		nodes, err := tx.ListNodeClientTraffics(ctx, "ali@example.com")
+		if err != nil {
+			return err
+		}
+		if len(nodes) != 2 || nodes[1].Up != 300 || nodes[1].Down != 400 || nodes[2].Up != 200 || nodes[2].Down != 100 {
+			t.Fatalf("nodes = %#v", nodes)
+		}
+		snapshot, err := tx.SnapshotClientNodes(ctx, "ali@example.com", 500)
+		if err != nil {
+			return err
+		}
+		if len(snapshot) != 2 || snapshot[0].NodeID != 1 || snapshot[0].LastUp != 300 || snapshot[1].NodeID != 2 || snapshot[1].LastDown != 100 {
+			t.Fatalf("snapshot = %#v", snapshot)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("node lookups: %v", err)
+	}
+}
+
+func TestRuleClientNodeBaselinesRoundtripAndPrune(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "x-ui.db")
+	createNodeTestSchema(t, dbPath)
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	execTestSQL(t, db, `INSERT INTO inbounds(id, node_id) VALUES(10, 1), (20, 2)`)
+	db.Close()
+	insertNodeTestClient(t, dbPath, 1, 1, "ali@example.com", 1000, 2000, 10, 20)
+	setNodeTestCounter(t, dbPath, 1, "ali@example.com", 300, 400)
+	setNodeTestCounter(t, dbPath, 2, "ali@example.com", 500, 600)
+
+	st, err := Open(ctx, dbPath, time.Second)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+
+	var rule1, rule2 int64
+	err = st.WithImmediateTx(ctx, func(tx *Tx) error {
+		var err error
+		rule1, err = tx.CreateRule(ctx, Rule{
+			InboundID: 10, Email: "", FactorPPM: 2_000_000, State: StateActive, CreatedAt: 100, UpdatedAt: 100, ActivatedAt: ptrInt64(100),
+		})
+		if err != nil {
+			return err
+		}
+		if err := tx.CreateScope(ctx, Scope{RuleID: rule1, InboundID: ptrInt64(10), CreatedAt: 100, UpdatedAt: 100}); err != nil {
+			return err
+		}
+		nodes, err := tx.SnapshotClientNodes(ctx, "ali@example.com", 100)
+		if err != nil {
+			return err
+		}
+		if err := tx.CreateRuleClient(ctx, RuleClient{
+			RuleID: rule1, TrafficID: 1, InboundID: 10, Email: "ali@example.com", LastUp: 1000, LastDown: 2000, UpdatedAt: 100,
+		}); err != nil {
+			return err
+		}
+		if err := tx.ReplaceRuleClientNodes(ctx, rule1, 1, nodes); err != nil {
+			return err
+		}
+
+		// A second inbound scope on a different node does not conflict with rule1.
+		rule2, err = tx.CreateRule(ctx, Rule{
+			InboundID: 20, Email: "", FactorPPM: 3_000_000, State: StateActive, CreatedAt: 100, UpdatedAt: 100, ActivatedAt: ptrInt64(100),
+		})
+		if err != nil {
+			return err
+		}
+		if err := tx.CreateScope(ctx, Scope{RuleID: rule2, InboundID: ptrInt64(20), CreatedAt: 100, UpdatedAt: 100}); err != nil {
+			return err
+		}
+		conflict, err := tx.ConflictingRuleForScopeClient(ctx, 1, ptrInt64(20), ptrInt64(2), rule2, StateActive, StatePaused)
+		if err != nil {
+			return err
+		}
+		if conflict != nil {
+			t.Fatalf("cross-node scope unexpectedly conflicted with rule %d", conflict.ID)
+		}
+		if err := tx.CreateRuleClient(ctx, RuleClient{
+			RuleID: rule2, TrafficID: 1, InboundID: 20, Email: "ali@example.com", LastUp: 1000, LastDown: 2000, UpdatedAt: 100,
+		}); err != nil {
+			return err
+		}
+		if err := tx.ReplaceRuleClientNodes(ctx, rule2, 1, nodes); err != nil {
+			return err
+		}
+
+		// CopyRuleClient copies node baselines too.
+		rule3, err := tx.CreateRule(ctx, Rule{
+			InboundID: 10, Email: "", FactorPPM: 2_000_000, State: StateActive, CreatedAt: 100, UpdatedAt: 100, ActivatedAt: ptrInt64(100),
+		})
+		if err != nil {
+			return err
+		}
+		if err := tx.CopyRuleClient(ctx, rule1, rule3, 1); err != nil {
+			return err
+		}
+		copiedNodes, err := tx.ListRuleClientNodes(ctx, rule3, 1)
+		if err != nil {
+			return err
+		}
+		if len(copiedNodes) != 2 || copiedNodes[1].LastUp != 300 || copiedNodes[2].LastDown != 600 {
+			t.Fatalf("copied node baselines = %#v", copiedNodes)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("node baseline roundtrip: %v", err)
+	}
+
+	// Disabling rule1 and rule3 and running cleanup prunes their node baselines without touching rule2.
+	err = st.WithImmediateTx(ctx, func(tx *Tx) error {
+		if err := tx.SetRuleDisabled(ctx, rule1, 200); err != nil {
+			return err
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT id FROM xui_factor_rules WHERE id <> ? AND id <> ?`, rule1, rule2)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			if err := tx.SetRuleDisabled(ctx, id, 200); err != nil {
+				return err
+			}
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		t.Fatalf("disable rules: %v", err)
+	}
+	if _, err := st.Cleanup(ctx, CleanupOptions{Now: 1000, MissingClientGrace: 30, DisabledRuleRetention: 100, AuditRetention: 1000}); err != nil {
+		t.Fatalf("cleanup: %v", err)
+	}
+	var remaining int
+	if err := st.queryRowContext(ctx, `SELECT COUNT(*) FROM xui_factor_rule_client_nodes`).Scan(&remaining); err != nil {
+		t.Fatalf("count node baselines: %v", err)
+	}
+	if remaining != 2 {
+		t.Fatalf("remaining node baselines = %d, want 2 (from active rule2)", remaining)
+	}
+}
+
+func ptrInt64(v int64) *int64 { return &v }
+
+func sameInt64Ptr(a, b *int64) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
 func createTestSchema(t *testing.T, dbPath string) {
 	t.Helper()
 	db, err := sql.Open("sqlite", dbPath)

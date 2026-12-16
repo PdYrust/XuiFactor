@@ -360,3 +360,46 @@ func TestDatabaseFolderFallbackFromEnvAndPanelFile(t *testing.T) {
 		t.Fatalf("packaged config path = %q, want %q", cfg.DatabasePath, wantEnvPath)
 	}
 }
+
+func TestMultiInboundPolicyConfig(t *testing.T) {
+	if Defaults().MultiInboundPolicy != MultiInboundSkip {
+		t.Fatalf("default multi_inbound_policy = %q, want skip", Defaults().MultiInboundPolicy)
+	}
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"skip", MultiInboundSkip},
+		{"min", MultiInboundMin},
+		{"max", MultiInboundMax},
+		{"MAX", MultiInboundMax},
+	} {
+		path := filepath.Join(t.TempDir(), "config.json")
+		if err := os.WriteFile(path, []byte(`{"multi_inbound_policy":"`+tc.raw+`"}`), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatalf("load %q: %v", tc.raw, err)
+		}
+		if cfg.MultiInboundPolicy != tc.want {
+			t.Fatalf("load %q = %q, want %q", tc.raw, cfg.MultiInboundPolicy, tc.want)
+		}
+	}
+
+	badPath := filepath.Join(t.TempDir(), "bad.json")
+	if err := os.WriteFile(badPath, []byte(`{"multi_inbound_policy":"avg"}`), 0o600); err != nil {
+		t.Fatalf("write bad config: %v", err)
+	}
+	if _, err := Load(badPath); err == nil || !strings.Contains(err.Error(), "invalid multi_inbound_policy") {
+		t.Fatalf("expected invalid multi_inbound_policy error, got %v", err)
+	}
+
+	cfg, err := Load(filepath.Join("..", "..", "config", "config.json"))
+	if err != nil {
+		t.Fatalf("load packaged config: %v", err)
+	}
+	if cfg.MultiInboundPolicy != MultiInboundSkip {
+		t.Fatalf("packaged multi_inbound_policy = %q, want skip", cfg.MultiInboundPolicy)
+	}
+}

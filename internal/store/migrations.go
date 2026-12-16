@@ -32,6 +32,17 @@ var migrationTableStatements = []string{
 		updated_at BIGINT NOT NULL,
 		PRIMARY KEY(rule_id, traffic_id)
 	)`,
+	`CREATE TABLE IF NOT EXISTS xui_factor_rule_client_nodes (
+		rule_id BIGINT NOT NULL,
+		traffic_id BIGINT NOT NULL,
+		node_id BIGINT NOT NULL,
+		last_up BIGINT NOT NULL DEFAULT 0,
+		last_down BIGINT NOT NULL DEFAULT 0,
+		rem_up BIGINT NOT NULL DEFAULT 0,
+		rem_down BIGINT NOT NULL DEFAULT 0,
+		updated_at BIGINT NOT NULL DEFAULT 0,
+		PRIMARY KEY(rule_id, traffic_id, node_id)
+	)`,
 	`CREATE TABLE IF NOT EXISTS xui_factor_scopes (
 		rule_id BIGINT PRIMARY KEY,
 		inbound_id BIGINT,
@@ -86,6 +97,8 @@ var migrationIndexStatements = []string{
 		ON xui_factor_rule_clients(traffic_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_xui_factor_rule_clients_missing
 		ON xui_factor_rule_clients(missing_since)`,
+	`CREATE INDEX IF NOT EXISTS idx_xui_factor_rule_client_nodes_traffic
+		ON xui_factor_rule_client_nodes(traffic_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_xui_factor_scopes_inbound
 		ON xui_factor_scopes(inbound_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_xui_factor_excludes_state
@@ -140,6 +153,16 @@ var migrationColumns = map[string][]migrationColumn{
 		{name: "rem_up", ddl: "rem_up BIGINT NOT NULL DEFAULT 0"},
 		{name: "rem_down", ddl: "rem_down BIGINT NOT NULL DEFAULT 0"},
 		{name: "missing_since", ddl: "missing_since BIGINT"},
+		{name: "updated_at", ddl: "updated_at BIGINT NOT NULL DEFAULT 0"},
+	},
+	"xui_factor_rule_client_nodes": {
+		{name: "rule_id", ddl: "rule_id BIGINT NOT NULL DEFAULT 0"},
+		{name: "traffic_id", ddl: "traffic_id BIGINT NOT NULL DEFAULT 0"},
+		{name: "node_id", ddl: "node_id BIGINT NOT NULL DEFAULT 0"},
+		{name: "last_up", ddl: "last_up BIGINT NOT NULL DEFAULT 0"},
+		{name: "last_down", ddl: "last_down BIGINT NOT NULL DEFAULT 0"},
+		{name: "rem_up", ddl: "rem_up BIGINT NOT NULL DEFAULT 0"},
+		{name: "rem_down", ddl: "rem_down BIGINT NOT NULL DEFAULT 0"},
 		{name: "updated_at", ddl: "updated_at BIGINT NOT NULL DEFAULT 0"},
 	},
 	"xui_factor_scopes": {

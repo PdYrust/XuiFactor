@@ -225,6 +225,12 @@ func (tx *Tx) pruneMissingRuleClients(ctx context.Context, cutoff, now int64, dr
 	}
 
 	for _, target := range targets {
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM xui_factor_rule_client_nodes
+			WHERE rule_id = ? AND traffic_id = ?
+		`, target.ruleID, target.trafficID); err != nil {
+			return 0, err
+		}
 		_, err := tx.ExecContext(ctx, `
 			DELETE FROM xui_factor_rule_clients
 			WHERE rule_id = ? AND traffic_id = ?
@@ -291,6 +297,9 @@ func (tx *Tx) pruneDisabledRules(ctx context.Context, cutoff, now int64, dryRun 
 			message = "disabled scope metadata pruned"
 		}
 		if err := tx.AddEvent(ctx, &target.ruleID, EventCleanup, message, now); err != nil {
+			return 0, 0, err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM xui_factor_rule_client_nodes WHERE rule_id = ?`, target.ruleID); err != nil {
 			return 0, 0, err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM xui_factor_rule_clients WHERE rule_id = ?`, target.ruleID); err != nil {

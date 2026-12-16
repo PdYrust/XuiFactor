@@ -70,21 +70,31 @@ func (s *Service) Enable(ctx context.Context, req EnableRequest) (store.Rule, er
 			return describeSelectorError("find client", err)
 		}
 
-		conflict, err := tx.ActiveRuleForTraffic(ctx, client.ID)
-		if err == nil {
-			return store.ConflictError("active rule %d already targets traffic id %d", conflict.ID, client.ID)
-		}
-		if !errors.Is(err, store.ErrNotFound) {
+		conflict, err := tx.ConflictingRuleForScopeClient(ctx, client.ID, req.InboundID, nil, 0, store.StateActive, store.StatePaused)
+		if err != nil {
 			return err
 		}
-
-		ruleInboundID := client.InboundID
 		if req.InboundID != nil {
-			ruleInboundID = *req.InboundID
+			nodeID, err := tx.InboundHostNodeID(ctx, *req.InboundID)
+			if err != nil {
+				return err
+			}
+			conflict, err = tx.ConflictingRuleForScopeClient(ctx, client.ID, req.InboundID, nodeID, 0, store.StateActive, store.StatePaused)
+			if err != nil {
+				return err
+			}
+		}
+		if conflict != nil {
+			return store.ConflictError("active rule %d already targets traffic id %d", conflict.ID, client.ID)
+		}
+
+		ruleInboundID := 0
+		if req.InboundID != nil {
+			ruleInboundID = int(*req.InboundID)
 		}
 		ruleID, err := tx.CreateRule(ctx, store.Rule{
 			Name:        strings.TrimSpace(req.Name),
-			InboundID:   ruleInboundID,
+			InboundID:   int64(ruleInboundID),
 			Email:       email,
 			FactorPPM:   factorPPM,
 			State:       store.StateActive,
@@ -105,6 +115,13 @@ func (s *Service) Enable(ctx context.Context, req EnableRequest) (store.Rule, er
 			LastDown:  client.Down,
 			UpdatedAt: now,
 		}); err != nil {
+			return err
+		}
+		nodes, err := tx.SnapshotClientNodes(ctx, client.Email, now)
+		if err != nil {
+			return err
+		}
+		if err := tx.ReplaceRuleClientNodes(ctx, ruleID, client.ID, nodes); err != nil {
 			return err
 		}
 

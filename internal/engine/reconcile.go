@@ -285,12 +285,26 @@ func reconcileSingleRule(ctx context.Context, tx *store.Tx, rule store.Rule, sco
 		return result, err
 	}
 
-	if conflict, err := tx.ActiveScopeForTrafficExcept(ctx, current.ID, rule.ID); err == nil {
-		result, orphanErr := orphanRule(ctx, tx, rule, now, dryRun, fmt.Sprintf("traffic id %d already has active scope rule %d", current.ID, conflict.ID))
-		result.Conflicts = 1
-		return result, orphanErr
-	} else if !errors.Is(err, store.ErrNotFound) {
+	ruleInb := rule.ScopeInboundID()
+	var ruleNodeID *int64
+	if ruleInb != nil {
+		ruleNodeID, err = tx.InboundHostNodeID(ctx, *ruleInb)
+		if err != nil {
+			return ReconcileResult{}, err
+		}
+	}
+	if conflict, err := tx.ConflictingRuleForScopeClient(ctx, current.ID, ruleInb, ruleNodeID, rule.ID, store.StateActive); err != nil {
 		return ReconcileResult{}, err
+	} else if conflict != nil {
+		hasScope, err := tx.RuleHasScope(ctx, conflict.ID)
+		if err != nil {
+			return ReconcileResult{}, err
+		}
+		if hasScope {
+			result, orphanErr := orphanRule(ctx, tx, rule, now, dryRun, fmt.Sprintf("traffic id %d already has active scope rule %d", current.ID, conflict.ID))
+			result.Conflicts = 1
+			return result, orphanErr
+		}
 	}
 
 	if repaired {
@@ -311,10 +325,23 @@ func compatibleScopeForClient(ctx context.Context, tx *store.Tx, scopes []store.
 		if !matches {
 			continue
 		}
-		if conflict, err := tx.ActiveScopeForTrafficExcept(ctx, client.ID, scope.RuleID); err == nil && conflict.ID != scope.RuleID {
-			continue
-		} else if !errors.Is(err, store.ErrNotFound) {
+		var scopeNodeID *int64
+		if scope.InboundID != nil {
+			scopeNodeID, err = tx.InboundHostNodeID(ctx, *scope.InboundID)
+			if err != nil {
+				return store.Scope{}, false, err
+			}
+		}
+		if conflict, err := tx.ConflictingRuleForScopeClient(ctx, client.ID, scope.InboundID, scopeNodeID, scope.RuleID, store.StateActive); err != nil {
 			return store.Scope{}, false, err
+		} else if conflict != nil {
+			hasScope, err := tx.RuleHasScope(ctx, conflict.ID)
+			if err != nil {
+				return store.Scope{}, false, err
+			}
+			if hasScope && conflict.ID != scope.RuleID {
+				continue
+			}
 		}
 		return scope, true, nil
 	}
@@ -364,7 +391,14 @@ func adoptOrSupersede(ctx context.Context, tx *store.Tx, scope store.Scope, rule
 		}
 		return true, nil
 	}
-	adopted, reason, err := adoptSingleRuleIntoScope(ctx, tx, scope, rule, client, now)
+	var scopeNodeID *int64
+	if scope.InboundID != nil {
+		scopeNodeID, err = tx.InboundHostNodeID(ctx, *scope.InboundID)
+		if err != nil {
+			return false, err
+		}
+	}
+	adopted, reason, err := adoptSingleRuleIntoScope(ctx, tx, scope, scopeNodeID, rule, client, now)
 	if err != nil {
 		return false, err
 	}

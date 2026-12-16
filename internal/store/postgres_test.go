@@ -21,10 +21,12 @@ import (
 const postgresTestLockKey = int64(0x58554946_54455354) // "XUIFTEST"
 
 var postgresTestTables = []string{
+	"node_client_traffics",
 	"client_traffics",
 	"client_inbounds",
 	"clients",
 	"inbounds",
+	"xui_factor_rule_client_nodes",
 	"xui_factor_rule_clients",
 	"xui_factor_rules",
 	"xui_factor_scopes",

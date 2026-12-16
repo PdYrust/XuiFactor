@@ -208,6 +208,10 @@ func (tx *Tx) RefreshActiveRuleClientBaselinesForTraffic(ctx context.Context, tr
 	if current.Email != email {
 		return 0, ErrNotFound
 	}
+	nodes, err := tx.SnapshotClientNodes(ctx, current.Email, now)
+	if err != nil {
+		return 0, err
+	}
 	result, err := tx.ExecContext(ctx, `
 		UPDATE xui_factor_rule_clients
 		SET inbound_id = ?,
@@ -231,6 +235,31 @@ func (tx *Tx) RefreshActiveRuleClientBaselinesForTraffic(ctx context.Context, tr
 	count, err := result.RowsAffected()
 	if err != nil {
 		return 0, err
+	}
+	if count > 0 {
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM xui_factor_rule_client_nodes
+			WHERE traffic_id = ?
+				AND rule_id IN (
+					SELECT id
+					FROM xui_factor_rules
+					WHERE state = ?
+				)
+		`, trafficID, StateActive); err != nil {
+			return 0, err
+		}
+		for _, node := range nodes {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO xui_factor_rule_client_nodes(
+					rule_id, traffic_id, node_id, last_up, last_down, rem_up, rem_down, updated_at
+				)
+				SELECT id, ?, ?, ?, ?, 0, 0, ?
+				FROM xui_factor_rules
+				WHERE state = ?
+			`, trafficID, node.NodeID, node.LastUp, node.LastDown, now, StateActive); err != nil {
+				return 0, err
+			}
+		}
 	}
 	return int(count), nil
 }

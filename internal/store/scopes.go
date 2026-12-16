@@ -146,7 +146,7 @@ func (tx *Tx) RuleClientCount(ctx context.Context, ruleID int64) (int, error) {
 }
 
 func (tx *Tx) CopyRuleClient(ctx context.Context, fromRuleID, toRuleID, trafficID int64) error {
-	_, err := tx.ExecContext(ctx, `
+	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO xui_factor_rule_clients(
 			rule_id, traffic_id, inbound_id, email,
 			last_up, last_down,
@@ -157,8 +157,10 @@ func (tx *Tx) CopyRuleClient(ctx context.Context, fromRuleID, toRuleID, trafficI
 			rem_up, rem_down, missing_since, updated_at
 		FROM xui_factor_rule_clients
 		WHERE rule_id = ? AND traffic_id = ?
-	`, toRuleID, fromRuleID, trafficID)
-	return err
+	`, toRuleID, fromRuleID, trafficID); err != nil {
+		return err
+	}
+	return tx.CopyRuleClientNodes(ctx, fromRuleID, toRuleID, trafficID)
 }
 
 func (tx *Tx) ActiveRuleForTrafficExcept(ctx context.Context, trafficID, exceptRuleID int64) (Rule, error) {

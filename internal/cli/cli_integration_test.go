@@ -1061,6 +1061,108 @@ func TestCLIDoctorAndTickUsePanelDatabaseFolder(t *testing.T) {
 	assertCLITestCounters(t, dbPath, 1, 120, 240)
 }
 
+func TestCLIMultiNodeExplainAndClientStatusIsolateNodes(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "x-ui.db")
+	configPath := filepath.Join(dir, "config.json")
+	db := openCLITestDB(t, dbPath)
+	defer db.Close()
+	execCLITestSQL(t, db, `CREATE TABLE inbounds (id INTEGER PRIMARY KEY, node_id INTEGER)`)
+	execCLITestSQL(t, db, `CREATE TABLE clients (id INTEGER PRIMARY KEY, email TEXT)`)
+	execCLITestSQL(t, db, `CREATE TABLE client_inbounds (client_id INTEGER NOT NULL, inbound_id INTEGER NOT NULL)`)
+	execCLITestSQL(t, db, `CREATE TABLE client_traffics (
+		id INTEGER PRIMARY KEY, inbound_id INTEGER, enable numeric, email TEXT UNIQUE,
+		up INTEGER, down INTEGER, expiry_time INTEGER, total INTEGER, reset INTEGER, last_online INTEGER
+	)`)
+	execCLITestSQL(t, db, `CREATE TABLE node_client_traffics (
+		id INTEGER PRIMARY KEY AUTOINCREMENT, node_id INTEGER NOT NULL, email TEXT NOT NULL, up INTEGER, down INTEGER
+	)`)
+	execCLITestSQL(t, db, `INSERT INTO inbounds(id, node_id) VALUES(10, 1), (20, 2)`)
+	execCLITestSQL(t, db, `INSERT INTO clients(id, email) VALUES(1, 'ali@example.com')`)
+	execCLITestSQL(t, db, `INSERT INTO client_inbounds(client_id, inbound_id) VALUES(1, 10), (1, 20)`)
+	execCLITestSQL(t, db, `INSERT INTO client_traffics(id, inbound_id, enable, email, up, down, expiry_time, total, reset, last_online)
+		VALUES(1, 10, 1, 'ali@example.com', 1000, 1000, 0, 0, 0, 0)`)
+	execCLITestSQL(t, db, `INSERT INTO node_client_traffics(node_id, email, up, down) VALUES(1, 'ali@example.com', 300, 400), (2, 'ali@example.com', 200, 100)`)
+	writeCLITestConfig(t, configPath, dbPath, filepath.Join(dir, "backups"))
+
+	var out, errOut bytes.Buffer
+	app := New(&out, &errOut)
+	run := func(args ...string) string {
+		t.Helper()
+		out.Reset()
+		errOut.Reset()
+		fullArgs := append([]string{"--config", configPath}, args...)
+		if code := app.Run(fullArgs); code != 0 {
+			t.Fatalf("%v exited %d, stderr=%q stdout=%q", args, code, errOut.String(), out.String())
+		}
+		return out.String()
+	}
+
+	run("enable-all", "--inbound-id", "10", "--factor", "2")
+	run("enable-all", "--inbound-id", "20", "--factor", "3")
+
+	explainNode1 := run("explain", "--email", "ali@example.com", "--inbound-id", "10")
+	if !strings.Contains(explainNode1, "effective factor: 2") || !strings.Contains(explainNode1, "on node 1") {
+		t.Fatalf("explain node 1 = %q", explainNode1)
+	}
+	explainNode2 := run("explain", "--email", "ali@example.com", "--inbound-id", "20")
+	if !strings.Contains(explainNode2, "effective factor: 3") || !strings.Contains(explainNode2, "on node 2") {
+		t.Fatalf("explain node 2 = %q", explainNode2)
+	}
+	clientsNode1 := run("status", "--clients", "--inbound-id", "10")
+	if !strings.Contains(clientsNode1, "factor=2") {
+		t.Fatalf("clients node 1 = %q", clientsNode1)
+	}
+	clientsNode2 := run("status", "--clients", "--inbound-id", "20")
+	if !strings.Contains(clientsNode2, "factor=3") {
+		t.Fatalf("clients node 2 = %q", clientsNode2)
+	}
+}
+
+func TestCLIMultiInboundConflictExplainDoctorAndReport(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "x-ui.db")
+	configPath := filepath.Join(dir, "config.json")
+	createCLITestSchema(t, dbPath)
+	insertCLITestTraffic(t, dbPath, 1, 1, "ali@example.com", 100, 200)
+	db := openCLITestDB(t, dbPath)
+	execCLITestSQL(t, db, `INSERT INTO client_inbounds(client_id, inbound_id) VALUES(1, 2)`)
+	db.Close()
+	writeCLITestConfig(t, configPath, dbPath, filepath.Join(dir, "backups"))
+
+	var out, errOut bytes.Buffer
+	app := New(&out, &errOut)
+	run := func(args ...string) string {
+		t.Helper()
+		out.Reset()
+		errOut.Reset()
+		fullArgs := append([]string{"--config", configPath}, args...)
+		if code := app.Run(fullArgs); code != 0 {
+			t.Fatalf("%v exited %d, stderr=%q stdout=%q", args, code, errOut.String(), out.String())
+		}
+		return out.String()
+	}
+
+	run("enable-all", "--inbound-id", "1", "--factor", "2")
+
+	explainOut := run("explain", "--email", "ali@example.com", "--inbound-id", "1")
+	if !strings.Contains(explainOut, "multi-inbound conflict on local") || !strings.Contains(explainOut, "multi_inbound_policy=skip") {
+		t.Fatalf("explain conflict = %q", explainOut)
+	}
+	clientsOut := run("status", "--clients", "--inbound-id", "1")
+	if !strings.Contains(clientsOut, "state=ambiguous") {
+		t.Fatalf("clients conflict = %q", clientsOut)
+	}
+	doctorOut := run("doctor")
+	if !strings.Contains(doctorOut, "skipped under multi_inbound_policy=skip") {
+		t.Fatalf("doctor conflict warning missing: %q", doctorOut)
+	}
+	reportOut := run("report")
+	if !strings.Contains(reportOut, "ambiguous: 1") {
+		t.Fatalf("report ambiguous count missing: %q", reportOut)
+	}
+}
+
 func TestCLIWriteCommandRequiresWritableDatabase(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("file permission check is not meaningful as root")
