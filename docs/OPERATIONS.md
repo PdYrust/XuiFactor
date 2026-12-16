@@ -17,8 +17,8 @@ Repository: https://github.com/PdYrust/XuiFactor
 Download the release archive that matches the server architecture, then install from the extracted package:
 
 ```sh
-tar -xzf xui-factor_v0.6.2_linux_amd64.tar.gz
-cd xui-factor_v0.6.2_linux_amd64
+tar -xzf xui-factor_v0.7.0_linux_amd64.tar.gz
+cd xui-factor_v0.7.0_linux_amd64
 sudo ./scripts/install.sh
 ```
 
@@ -479,3 +479,34 @@ Keep backup files until the recovered server has been verified.
 - Run `factor cleanup --dry-run` before manual metadata cleanup.
 - Verify `factor status` and `factor audit` after changes.
 - Keep backup files before uninstall or purge.
+
+## 25. Single-host per-inbound Xray shim (optional)
+
+Because Xray-core aggregates user traffic counters per email (`user>>>{email}>>>traffic>>>uplink/downlink`), a single server hosting multiple inbounds with different factors cannot separate one client's per-inbound bytes from the database alone. By default, XuiFactor protects those clients using `multi_inbound_policy` (`skip`, `min`, or `max`).
+
+When you need exact per-inbound factoring for a shared email on a **single server**, enable the optional transparent Xray gRPC shim:
+
+```sh
+sudo factor shim enable
+```
+
+Check shim status and policy generation:
+
+```sh
+factor shim status
+```
+
+Disable the shim and restore `x-ui.service` to its original `XUI_BIN_FOLDER`:
+
+```sh
+sudo factor shim disable
+```
+
+How it works and operational guarantees:
+
+- **Zero panel/config edits:** `3x-ui`'s source code, `/usr/local/x-ui/bin/config.json`, `/etc/x-ui/x-ui.db`, share links, and the real Xray binary in `/usr/local/x-ui/bin/` are never modified.
+- **Systemd persistence:** `factor shim enable` creates `/var/lib/xui-factor/shim-bin/` (symlinking `xray-linux-<arch>` to `xui-factor` and mirroring `*.dat` geo assets) and writes a drop-in at `/etc/systemd/system/x-ui.service.d/xui-factor-shim.conf` exporting `XUI_BIN_FOLDER` and `XUI_FACTOR_REAL_XRAY_BIN`. The configuration survives server reboots, `x-ui` restarts, crashes, and in-panel Xray core updates.
+- **Per-inbound isolation:** For clients with an effective factor above `1`, the shim rewrites the internal Xray email label in memory (`xf1.<base64url(tag)>.<email>`, which never travels over the network) and proxies `StatsService` and `HandlerService` over a private Unix socket, returning clean original emails and exact per-inbound factored counters to `3x-ui`.
+- **No double factoring:** While the shim is active on local inbounds, `xui-factor` syncs its policy snapshot atomically (`/run/xui-factor/shim-policy.json`) and skips sidecar factoring for those local inbounds. On a Master panel with remote nodes, local inbounds use the shim while remote nodes continue to be factored independently via `node_client_traffics`.
+- **Clean teardown:** Running `sudo factor shim disable` (or `sudo ./scripts/uninstall.sh`) removes the drop-in and `/var/lib/xui-factor/shim-bin/`, returning `3x-ui` to its default sidecar behavior cleanly.
+- **Scope:** Applies to protocols running inside Xray (VLESS, VMess, Trojan, Shadowsocks, Shadowsocks-2022, Hysteria, WireGuard). Separate sidecar protocols outside Xray (such as MTProto or TUIC) continue using standard `multi_inbound_policy` protection.

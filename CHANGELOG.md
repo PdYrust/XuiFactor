@@ -2,6 +2,19 @@
 
 All notable changes to XuiFactor are documented in this file.
 
+## v0.7.0 - Stable
+
+### Added
+
+- Optional transparent Xray gRPC shim (`factor shim enable`, `factor shim disable`, `factor shim status`) for exact per-inbound factoring when one email is attached to multiple inbounds with different factors on a single server.
+- In-memory Xray config rewriting (`api.listen` moved to a private `0600` Unix socket, `xf1.<base64url(tag)>.<email>` internal labels) without modifying `3x-ui`, `/usr/local/x-ui/bin/config.json`, `/etc/x-ui/x-ui.db`, share links, or the real Xray binary.
+- Full gRPC wire proxy for Xray `StatsService` (supporting modern 3x-ui monotonic `Reset=false` polling and `Reset=true`) and `HandlerService` (`AddInbound`, `AlterInbound` `AddUser`/`RemoveUser`, `GetInboundUsers`), preserving all protocol credentials byte-for-byte.
+- Atomic local policy snapshot sync from daemon ticks (`/run/xui-factor/shim-policy.json`), automatic duplicate-factoring prevention on local inbounds while keeping remote node attribution (`node_client_traffics`) active on Master+Node panels, and automatic shim teardown in `scripts/uninstall.sh`.
+
+### Changed
+
+- Release metadata, package examples, and workflow defaults updated to v0.7.0.
+
 ## v0.6.2 - Stable
 
 ### Added

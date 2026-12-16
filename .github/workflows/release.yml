@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag, for example v0.6.2
+        description: Release tag, for example v0.7.0
         required: true
         type: string
       title:
-        description: Release title, for example XuiFactor v0.6.2
+        description: Release title, for example XuiFactor v0.7.0
         required: true
         type: string
       prerelease:
@@ -34,7 +34,7 @@ on:
       notes_file:
         description: Notes file path when notes_mode is file
         required: false
-        default: docs/releases/v0.6.2.md
+        default: docs/releases/v0.7.0.md
         type: string
       notes_body:
         description: Notes text when notes_mode is manual
