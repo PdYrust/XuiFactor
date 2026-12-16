@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -37,6 +38,8 @@ func newScenarioHarness(t *testing.T, withNodes bool) *scenarioHarness {
 		total INTEGER NOT NULL DEFAULT 0,
 		preserve_client_traffic INTEGER NOT NULL DEFAULT 0
 	)`)
+	execTickSQL(t, db, `ALTER TABLE inbounds ADD COLUMN tag TEXT NOT NULL DEFAULT ''`)
+	execTickSQL(t, db, `UPDATE inbounds SET tag = 'inbound-' || id WHERE tag = ''`)
 	execTickSQL(t, db, `CREATE TABLE clients (
 		id INTEGER PRIMARY KEY,
 		email TEXT UNIQUE NOT NULL,
@@ -145,7 +148,7 @@ func (h *scenarioHarness) open(t *testing.T) {
 
 func (h *scenarioHarness) addInbound(t *testing.T, id int64, nodeID *int64) {
 	t.Helper()
-	execTickSQL(t, h.db, `INSERT INTO inbounds(id, node_id) VALUES(?, ?)`, id, nodeID)
+	execTickSQL(t, h.db, `INSERT INTO inbounds(id, node_id, tag) VALUES(?, ?, ?)`, id, nodeID, fmt.Sprintf("inbound-%d", id))
 }
 
 func (h *scenarioHarness) addNode(t *testing.T, id int64, name string) {

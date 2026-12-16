@@ -17,6 +17,7 @@ import (
 	"github.com/PdYrust/XuiFactor/internal/config"
 	"github.com/PdYrust/XuiFactor/internal/daemon"
 	"github.com/PdYrust/XuiFactor/internal/engine"
+	"github.com/PdYrust/XuiFactor/internal/shim"
 	"github.com/PdYrust/XuiFactor/internal/store"
 )
 
@@ -40,9 +41,11 @@ var (
 )
 
 type App struct {
-	Out  io.Writer
-	Err  io.Writer
-	Info buildinfo.Info
+	Out            io.Writer
+	Err            io.Writer
+	Info           buildinfo.Info
+	ShimInstall    shim.InstallConfig
+	ShimPolicyPath string
 }
 
 func New(out, err io.Writer) *App {
@@ -137,6 +140,10 @@ func (a *App) Run(args []string) int {
 		return a.runTick(ctx, common, args[1:])
 	case "run":
 		return a.runDaemon(ctx, common, args[1:])
+	case "shim":
+		return a.runShim(ctx, common, args[1:])
+	case "xray-shim":
+		return a.runXrayShim(ctx, args[1:])
 	default:
 		fmt.Fprintf(a.Err, "%s: unknown command %q\n\n", appName, args[0])
 		a.printUsage(a.Err)
@@ -337,8 +344,14 @@ func (a *App) runDoctor(ctx context.Context, opts commonOptions, args []string) 
 			a.printError(err)
 			return 1
 		}
-		if effective.AmbiguousClients > 0 {
-			warnings = append(warnings, fmt.Sprintf("%d client(s) belong to multiple inbounds with different factors on the same host; skipped under multi_inbound_policy=%s", effective.AmbiguousClients, cfg.MultiInboundPolicy))
+		shimActive := cfg.ShimEnabled
+		if !shimActive {
+			if stShim, err := shim.NewInstaller(a.ShimInstall).Status(); err == nil && stShim.Enabled {
+				shimActive = true
+			}
+		}
+		if effective.AmbiguousClients > 0 && !shimActive {
+			warnings = append(warnings, fmt.Sprintf("%d client(s) belong to multiple inbounds with different factors on the same host; skipped under multi_inbound_policy=%s (or run 'factor shim enable' for exact per-inbound factoring on a single server)", effective.AmbiguousClients, cfg.MultiInboundPolicy))
 		}
 	} else {
 		warnings = append(warnings, "rules unavailable: metadata tables are missing")
@@ -435,6 +448,9 @@ func (a *App) runStatus(ctx context.Context, opts commonOptions, args []string) 
 	out.Field("excludes", len(effective.Excludes))
 	out.Field("overrides", len(effective.Overrides))
 	out.Field("effective factored clients", effective.EffectiveFactoredClients)
+	if stShim, err := shim.NewInstaller(a.ShimInstall).Status(); err == nil && stShim.Enabled {
+		out.Field("shim", "enabled")
+	}
 
 	scopes := make([]store.Rule, 0)
 	singles := make([]store.Rule, 0)
@@ -1291,6 +1307,9 @@ func (a *App) runTick(ctx context.Context, opts commonOptions, args []string) in
 	}
 	defer st.Close()
 
+	if stShim, err := shim.NewInstaller(a.ShimInstall).Status(); err == nil && stShim.Enabled {
+		cfg.ShimEnabled = true
+	}
 	runner := daemon.New(st, cfg, a.Out, a.Err)
 	result, err := runner.Tick(ctx)
 	if err != nil {
@@ -1335,6 +1354,10 @@ func (a *App) runDaemon(ctx context.Context, opts commonOptions, args []string) 
 	defer stop()
 
 	runner := daemon.New(st, cfg, a.Out, a.Err)
+	if stShim, err := shim.NewInstaller(a.ShimInstall).Status(); err == nil && stShim.Enabled {
+		cfg.ShimEnabled = true
+		runner = daemon.New(st, cfg, a.Out, a.Err)
+	}
 	if err := runner.Run(runCtx); err != nil {
 		a.printError(err)
 		return 1
@@ -2444,6 +2467,7 @@ Commands:
   reconcile  Repair ineffective rules and policies
   tick       Apply one factor tick and exit
   run        Start the factor sidecar
+  shim       Manage the optional Xray gRPC shim (enable, disable, status)
 
 Flags:
   -h, --help      Show this help text
@@ -2473,7 +2497,10 @@ const helpExamples = `  factor enable --email user@example.com --factor 1.2
   factor reconcile --dry-run
   factor doctor
   factor tick
-  factor run`
+  factor run
+  factor shim enable
+  factor shim status
+  factor shim disable`
 
 func (a *App) printUsage(w io.Writer) {
 	fmt.Fprintf(w, "%s\n\n%s\n\nRun \"%s --help\" for command examples.\n", displayName, usageCore, appName)

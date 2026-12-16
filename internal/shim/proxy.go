@@ -1,0 +1,638 @@
+package shim
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/encoding"
+	"google.golang.org/grpc/status"
+
+	"github.com/PdYrust/XuiFactor/internal/shim/grpcpb"
+)
+
+type ProxyConfig struct {
+	FrontendListen string
+	BackendNetwork string
+	BackendAddress string
+	Snapshot       PolicySnapshot
+}
+
+type InboundTotal struct {
+	InboundTag string
+	Email      string
+	RawUp      int64
+	RawDown    int64
+	ExtraUp    int64
+	ExtraDown  int64
+}
+
+type Proxy struct {
+	cfg       ProxyConfig
+	frontLn   net.Listener
+	frontSrv  *grpc.Server
+	backendCC *grpc.ClientConn
+	statsBE   grpcpb.StatsServiceClient
+	handlerBE grpcpb.HandlerServiceClient
+	routerBE  grpcpb.RoutingServiceClient
+
+	mu                sync.RWMutex
+	table             *CompiledTable
+	factorer          *Factorer
+	realRawLast       map[string]int64
+	cumRaw            map[string]int64     // shimStatName -> cumulative raw bytes observed on current Xray instance
+	cumRawAll         map[string]int64     // shimStatName -> lifetime raw bytes across Reset=true polls too
+	cumExtra          map[string]int64     // realStatName -> cumulative extra bytes added on current Xray instance
+	cumExtraByInbound map[pairKey][2]int64 // (email, tag) -> [extraUp, extraDown]
+	lastReported      map[string]int64     // realStatName -> last returned value to 3x-ui
+
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func StartProxy(ctx context.Context, cfg ProxyConfig) (*Proxy, error) {
+	if strings.TrimSpace(cfg.FrontendListen) == "" {
+		return nil, errors.New("shim frontend listen address is required")
+	}
+	if strings.TrimSpace(cfg.BackendAddress) == "" {
+		return nil, errors.New("shim backend address is required")
+	}
+	if cfg.BackendNetwork == "" {
+		cfg.BackendNetwork = "unix"
+	}
+
+	backendCC, err := dialBackendWithRetry(ctx, cfg.BackendNetwork, cfg.BackendAddress, 10*time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("dial xray backend %s://%s: %w", cfg.BackendNetwork, cfg.BackendAddress, err)
+	}
+
+	frontLn, err := net.Listen("tcp", cfg.FrontendListen)
+	if err != nil {
+		_ = backendCC.Close()
+		return nil, fmt.Errorf("listen shim frontend %s: %w", cfg.FrontendListen, err)
+	}
+
+	p := &Proxy{
+		cfg:               cfg,
+		frontLn:           frontLn,
+		backendCC:         backendCC,
+		statsBE:           grpcpb.NewStatsServiceClient(backendCC),
+		handlerBE:         grpcpb.NewHandlerServiceClient(backendCC),
+		routerBE:          grpcpb.NewRoutingServiceClient(backendCC),
+		table:             Compile(cfg.Snapshot),
+		factorer:          NewFactorer(),
+		realRawLast:       make(map[string]int64),
+		cumRaw:            make(map[string]int64),
+		cumRawAll:         make(map[string]int64),
+		cumExtra:          make(map[string]int64),
+		cumExtraByInbound: make(map[pairKey][2]int64),
+		lastReported:      make(map[string]int64),
+	}
+
+	frontSrv := grpc.NewServer(grpc.ForceServerCodec(encoding.GetCodec(grpcpb.CodecName)))
+	grpcpb.RegisterStatsServiceServer(frontSrv, &statsProxy{p: p})
+	grpcpb.RegisterHandlerServiceServer(frontSrv, &handlerProxy{p: p})
+	grpcpb.RegisterRoutingServiceServer(frontSrv, &routerProxy{p: p})
+	p.frontSrv = frontSrv
+
+	go func() { _ = frontSrv.Serve(frontLn) }()
+	return p, nil
+}
+
+func dialBackendWithRetry(ctx context.Context, network, addr string, timeout time.Duration) (*grpc.ClientConn, error) {
+	deadline := time.Now().Add(timeout)
+	target := addr
+	if network == "unix" {
+		target = "unix://" + addr
+	}
+	var lastErr error
+	for {
+		dialCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		cc, err := grpc.NewClient(target,
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithDefaultCallOptions(grpc.CallContentSubtype(grpcpb.CodecName)),
+		)
+		if err == nil {
+			cc.Connect()
+			state := cc.GetState()
+			if state.String() == "READY" || cc.WaitForStateChange(dialCtx, state) {
+				cancel()
+				return cc, nil
+			}
+			_ = cc.Close()
+		} else {
+			lastErr = err
+		}
+		cancel()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if time.Now().After(deadline) {
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, errors.New("timed out waiting for xray backend")
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+func (p *Proxy) Addr() string {
+	if p == nil || p.frontLn == nil {
+		return ""
+	}
+	return p.frontLn.Addr().String()
+}
+
+func (p *Proxy) Reload(snap PolicySnapshot, savedRemainders map[FactorKey][2]int64) {
+	next := Compile(snap)
+	p.mu.Lock()
+	p.table = next
+	if savedRemainders != nil {
+		p.factorer.RestoreRemainders(savedRemainders)
+	}
+	p.mu.Unlock()
+}
+
+func (p *Proxy) SnapshotRemainders() map[FactorKey][2]int64 {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.factorer.SnapshotRemainders()
+}
+
+// SnapshotInboundTotals returns the per-(email, inboundTag) cumulative raw and
+// extra byte counters tracked by the shim on the current Xray instance.
+func (p *Proxy) SnapshotInboundTotals() []InboundTotal {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	byKey := make(map[pairKey]*InboundTotal)
+	for shimName, raw := range p.cumRawAll {
+		tag, email, isUp, ok := parseShimUserStat(shimName)
+		if !ok {
+			continue
+		}
+		k := pairKey{email: email, inboundTag: tag}
+		tot := byKey[k]
+		if tot == nil {
+			tot = &InboundTotal{InboundTag: tag, Email: email}
+			byKey[k] = tot
+		}
+		if isUp {
+			tot.RawUp = raw
+		} else {
+			tot.RawDown = raw
+		}
+	}
+	for k, tot := range byKey {
+		if extra, ok := p.cumExtraByInbound[k]; ok {
+			tot.ExtraUp = extra[0]
+			tot.ExtraDown = extra[1]
+		}
+	}
+	out := make([]InboundTotal, 0, len(byKey))
+	for _, tot := range byKey {
+		out = append(out, *tot)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Email != out[j].Email {
+			return out[i].Email < out[j].Email
+		}
+		return out[i].InboundTag < out[j].InboundTag
+	})
+	return out
+}
+
+func (p *Proxy) Close() error {
+	p.closeOnce.Do(func() {
+		if p.frontSrv != nil {
+			p.frontSrv.GracefulStop()
+		}
+		if p.frontLn != nil {
+			_ = p.frontLn.Close()
+		}
+		if p.backendCC != nil {
+			_ = p.backendCC.Close()
+		}
+	})
+	return p.closeErr
+}
+
+// FrontendListen returns the address the shim gRPC frontend listens on.
+func (p *Proxy) FrontendListen() string {
+	return p.cfg.FrontendListen
+}
+
+type statsProxy struct {
+	grpcpb.UnimplementedStatsServiceServer
+	p *Proxy
+}
+
+func (s *statsProxy) GetStats(ctx context.Context, req *grpcpb.GetStatsRequest) (*grpcpb.GetStatsResponse, error) {
+	if IsPendingCounterKey(req.Name) || isShimUserCounterName(req.Name) {
+		return nil, status.Errorf(codes.NotFound, "%s not found", req.Name)
+	}
+	return s.p.statsBE.GetStats(ctx, req)
+}
+
+func (s *statsProxy) GetStatsOnline(ctx context.Context, req *grpcpb.GetStatsRequest) (*grpcpb.GetStatsResponse, error) {
+	return s.p.statsBE.GetStatsOnline(ctx, req)
+}
+
+func (s *statsProxy) GetSysStats(ctx context.Context, raw *grpcpb.RawMessage) (*grpcpb.RawMessage, error) {
+	return s.p.statsBE.GetSysStats(ctx, raw)
+}
+
+func (s *statsProxy) GetStatsOnlineIpList(ctx context.Context, raw *grpcpb.RawMessage) (*grpcpb.RawMessage, error) {
+	return s.p.statsBE.GetStatsOnlineIpList(ctx, raw)
+}
+
+func (s *statsProxy) GetUsersStats(ctx context.Context, req *grpcpb.GetUsersStatsRequest) (*grpcpb.GetUsersStatsResponse, error) {
+	resp, err := s.p.statsBE.GetUsersStats(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	p := s.p.currentTable()
+	merged := make(map[string]*grpcpb.UserStat, len(resp.Users))
+	order := make([]string, 0, len(resp.Users))
+	for _, u := range resp.Users {
+		if u == nil || u.Email == "" {
+			continue
+		}
+		orig := p.OriginalEmailForInbound("", u.Email)
+		cur, ok := merged[orig]
+		if !ok {
+			cur = &grpcpb.UserStat{Email: orig}
+			merged[orig] = cur
+			order = append(order, orig)
+		}
+		cur.Ips = append(cur.Ips, u.Ips...)
+		if u.Traffic != nil {
+			if cur.Traffic == nil {
+				cur.Traffic = &grpcpb.TrafficUserStat{}
+			}
+			cur.Traffic.Uplink += u.Traffic.Uplink
+			cur.Traffic.Downlink += u.Traffic.Downlink
+		}
+	}
+	out := &grpcpb.GetUsersStatsResponse{Users: make([]*grpcpb.UserStat, 0, len(order))}
+	for _, email := range order {
+		out.Users = append(out.Users, merged[email])
+	}
+	return out, nil
+}
+
+func (s *statsProxy) GetAllOnlineUsers(ctx context.Context, _ *grpcpb.GetAllOnlineUsersRequest) (*grpcpb.GetAllOnlineUsersResponse, error) {
+	resp, err := s.p.statsBE.GetAllOnlineUsers(ctx, &grpcpb.GetAllOnlineUsersRequest{})
+	if err != nil {
+		return nil, err
+	}
+	p := s.p.currentTable()
+	seen := make(map[string]bool, len(resp.Users))
+	out := make([]string, 0, len(resp.Users))
+	for _, u := range resp.Users {
+		orig := p.OriginalEmailForInbound("", u)
+		if orig != "" && !seen[orig] {
+			seen[orig] = true
+			out = append(out, orig)
+		}
+	}
+	return &grpcpb.GetAllOnlineUsersResponse{Users: out}, nil
+}
+
+func (s *statsProxy) QueryStats(ctx context.Context, req *grpcpb.QueryStatsRequest) (*grpcpb.QueryStatsResponse, error) {
+	if IsPendingCounterKey(req.Pattern) {
+		return &grpcpb.QueryStatsResponse{}, nil
+	}
+
+	resp, err := s.p.statsBE.QueryStats(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+
+	p := s.p.currentTable()
+	s.p.mu.Lock()
+	defer s.p.mu.Unlock()
+
+	// Detect Xray restart: if any previously seen raw counter dropped, reset cumulative tracking.
+	restarted := false
+	for _, st := range resp.Stat {
+		if st == nil || IsPendingCounterKey(st.Name) {
+			continue
+		}
+		if prev, ok := s.p.realRawLast[st.Name]; ok && st.Value < prev {
+			restarted = true
+			break
+		}
+	}
+	if restarted {
+		clear(s.p.realRawLast)
+		clear(s.p.cumRaw)
+		clear(s.p.cumRawAll)
+		clear(s.p.cumExtra)
+		clear(s.p.cumExtraByInbound)
+		clear(s.p.lastReported)
+	}
+
+	var passthrough []*grpcpb.Stat
+	realByEmail := make(map[string]*grpcpb.Stat)
+
+	for _, st := range resp.Stat {
+		if st == nil || IsPendingCounterKey(st.Name) {
+			continue
+		}
+		s.p.realRawLast[st.Name] = st.Value
+
+		if _, email, isUp, ok := parseShimUserStat(st.Name); ok {
+			addToUserStat(realByEmail, email, isUp, st.Value)
+			if req.Reset {
+				s.p.cumRawAll[st.Name] += st.Value
+			} else {
+				s.p.cumRaw[st.Name] = st.Value
+				s.p.cumRawAll[st.Name] = st.Value
+			}
+			continue
+		}
+
+		if email, isUp, ok := parsePlainUserStat(st.Name); ok {
+			addToUserStat(realByEmail, email, isUp, st.Value)
+			continue
+		}
+		passthrough = append(passthrough, st)
+	}
+	if req.Reset {
+		clear(s.p.cumRaw)
+		clear(s.p.cumExtra)
+		clear(s.p.lastReported)
+		for _, st := range resp.Stat {
+			if st == nil || IsPendingCounterKey(st.Name) {
+				continue
+			}
+			tag, email, isUp, ok := parseShimUserStat(st.Name)
+			if !ok {
+				continue
+			}
+			eff := p.Resolve(tag, email)
+			key := FactorKey{Email: email, InboundTag: tag, RuleID: eff.RuleID, FactorPPM: eff.FactorPPM}
+			var ex int64
+			if isUp {
+				ex, _ = s.p.factorer.Apply(key, st.Value, 0, false)
+			} else {
+				_, ex = s.p.factorer.Apply(key, 0, st.Value, false)
+			}
+			if ex > 0 {
+				pk := pairKey{email: email, inboundTag: tag}
+				pair := s.p.cumExtraByInbound[pk]
+				if isUp {
+					pair[0] += ex
+				} else {
+					pair[1] += ex
+				}
+				s.p.cumExtraByInbound[pk] = pair
+			}
+		}
+		out := make([]*grpcpb.Stat, 0, len(passthrough)+len(realByEmail))
+		out = append(out, passthrough...)
+		for _, st := range realByEmail {
+			out = append(out, st)
+		}
+		return &grpcpb.QueryStatsResponse{Stat: out}, nil
+	}
+
+	// Non-reset (modern 3x-ui GetTraffic): advance cumulative per-inbound extra
+	// monotonically so counters never move backwards when rules toggle.
+	type trackedPair struct {
+		email     string
+		isUp      bool
+		shimNames []string
+	}
+	// Group all seen shim counters by (email, isUp) so toggling a rule off keeps cumExtra intact.
+	byReal := make(map[string]*trackedPair)
+	for statName := range s.p.realRawLast {
+		if _, email, isUp, ok := parseShimUserStat(statName); ok {
+			rn := userStatName(email, isUp)
+			tp := byReal[rn]
+			if tp == nil {
+				tp = &trackedPair{email: email, isUp: isUp}
+				byReal[rn] = tp
+			}
+			tp.shimNames = append(tp.shimNames, statName)
+		}
+	}
+
+	for realName, tp := range byReal {
+		for _, shimName := range tp.shimNames {
+			tag, email, _, ok := parseShimUserStat(shimName)
+			if !ok {
+				continue
+			}
+			curVal := s.p.realRawLast[shimName]
+			eff := p.Resolve(tag, email)
+			key := FactorKey{Email: email, InboundTag: tag, RuleID: eff.RuleID, FactorPPM: eff.FactorPPM}
+			if eff.FactorPPM <= FactorScale {
+				key.FactorPPM = FactorScale
+			}
+			if ex := s.p.factorer.ApplyMonotonicDirection(key, curVal, tp.isUp); ex > 0 {
+				s.p.cumExtra[realName] += ex
+				pk := pairKey{email: email, inboundTag: tag}
+				pair := s.p.cumExtraByInbound[pk]
+				if tp.isUp {
+					pair[0] += ex
+				} else {
+					pair[1] += ex
+				}
+				s.p.cumExtraByInbound[pk] = pair
+			}
+		}
+	}
+
+	out := make([]*grpcpb.Stat, 0, len(passthrough)+len(realByEmail))
+	out = append(out, passthrough...)
+	for _, st := range realByEmail {
+		total := CapAdd(st.Value, s.p.cumExtra[st.Name])
+		if prev := s.p.lastReported[st.Name]; total < prev {
+			total = prev
+		}
+		s.p.lastReported[st.Name] = total
+		out = append(out, &grpcpb.Stat{Name: st.Name, Value: total})
+	}
+	return &grpcpb.QueryStatsResponse{Stat: out}, nil
+}
+
+type handlerProxy struct {
+	grpcpb.UnimplementedHandlerServiceServer
+	p *Proxy
+}
+
+func (h *handlerProxy) AddInbound(ctx context.Context, raw *grpcpb.RawMessage) (*grpcpb.RawMessage, error) {
+	if raw != nil && len(raw.Data) > 0 {
+		p := h.p.currentTable()
+		updated, err := grpcpb.RewriteAddInboundReqEmail(raw.Data, "", func(tag, email string) string {
+			return p.RewriteEmailForInbound(tag, email)
+		})
+		if err == nil {
+			raw = &grpcpb.RawMessage{Data: updated}
+		}
+	}
+	return h.p.handlerBE.Passthrough(ctx, "AddInbound", raw)
+}
+
+func (h *handlerProxy) AlterInbound(ctx context.Context, req *grpcpb.AlterInboundRequest) (*grpcpb.AlterInboundResponse, error) {
+	if req != nil && req.Operation != nil {
+		p := h.p.currentTable()
+		opType := req.Operation.TypeUrl
+		if idx := strings.LastIndex(opType, "/"); idx >= 0 {
+			opType = opType[idx+1:]
+		}
+		switch opType {
+		case "AddUserOperation", "xray.app.proxyman.command.AddUserOperation":
+			rewritten, changed, err := grpcpb.RewriteAddUserOpEmail(req.Operation.Value, func(email string) string {
+				return p.RewriteEmailForInbound(req.Tag, email)
+			})
+			if err != nil {
+				return nil, err
+			}
+			if changed {
+				anyOp, err := grpcpb.EncodeAnyRaw(req.Operation.TypeUrl, rewritten)
+				if err != nil {
+					return nil, err
+				}
+				req = &grpcpb.AlterInboundRequest{Tag: req.Tag, Operation: anyOp}
+			}
+		case "RemoveUserOperation", "xray.app.proxyman.command.RemoveUserOperation":
+			rewritten, changed, err := grpcpb.RewriteRemoveUserOpEmail(req.Operation.Value, func(email string) string {
+				return p.RewriteEmailForInbound(req.Tag, email)
+			})
+			if err != nil {
+				return nil, err
+			}
+			if changed {
+				anyOp, err := grpcpb.EncodeAnyRaw(req.Operation.TypeUrl, rewritten)
+				if err != nil {
+					return nil, err
+				}
+				req = &grpcpb.AlterInboundRequest{Tag: req.Tag, Operation: anyOp}
+			}
+		}
+	}
+	return h.p.handlerBE.AlterInbound(ctx, req)
+}
+
+func (h *handlerProxy) GetInboundUsers(ctx context.Context, req *grpcpb.GetInboundUserRequest) (*grpcpb.GetInboundUserResponse, error) {
+	if req != nil && req.Email != "" {
+		p := h.p.currentTable()
+		req = &grpcpb.GetInboundUserRequest{
+			Tag:   req.Tag,
+			Email: p.RewriteEmailForInbound(req.Tag, req.Email),
+		}
+	}
+	resp, err := h.p.handlerBE.GetInboundUsers(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	p := h.p.currentTable()
+	updated, err := grpcpb.RewriteGetInboundUserResp(resp.Raw, func(email string) string {
+		return p.OriginalEmailForInbound(req.Tag, email)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &grpcpb.GetInboundUserResponse{Raw: updated}, nil
+}
+
+func (h *handlerProxy) GetInboundUsersCount(ctx context.Context, req *grpcpb.GetInboundUserRequest) (*grpcpb.GetInboundUsersCountResponse, error) {
+	return h.p.handlerBE.GetInboundUsersCount(ctx, req)
+}
+
+func (h *handlerProxy) Passthrough(method string, ctx context.Context, raw *grpcpb.RawMessage) (*grpcpb.RawMessage, error) {
+	return h.p.handlerBE.Passthrough(ctx, method, raw)
+}
+
+type routerProxy struct {
+	grpcpb.UnimplementedRoutingServiceServer
+	p *Proxy
+}
+
+func (r *routerProxy) TestRoute(ctx context.Context, raw *grpcpb.RawMessage) (*grpcpb.RawMessage, error) {
+	return r.p.routerBE.TestRoute(ctx, raw)
+}
+
+func (r *routerProxy) SubscribeRoutingStats(stream grpc.ServerStream) error {
+	return status.Error(codes.Unimplemented, "SubscribeRoutingStats pass-through not enabled")
+}
+
+func (p *Proxy) currentTable() *CompiledTable {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.table
+}
+
+func userStatName(email string, isUp bool) string {
+	if isUp {
+		return "user>>>" + email + uplinkCounterTail
+	}
+	return "user>>>" + email + downlinkCounterTail
+}
+
+func addToUserStat(byEmail map[string]*grpcpb.Stat, email string, isUp bool, delta int64) {
+	if delta == 0 {
+		return
+	}
+	suffix := ">>>traffic>>>downlink"
+	if isUp {
+		suffix = ">>>traffic>>>uplink"
+	}
+	name := "user>>>" + email + suffix
+	cur, ok := byEmail[name]
+	if !ok {
+		cur = &grpcpb.Stat{Name: name}
+		byEmail[name] = cur
+	}
+	cur.Value += delta
+}
+
+func parsePlainUserStat(name string) (email string, isUp bool, ok bool) {
+	if !strings.HasPrefix(name, "user>>>") {
+		return "", false, false
+	}
+	rest := strings.TrimPrefix(name, "user>>>")
+	if strings.HasSuffix(rest, uplinkCounterTail) {
+		return strings.TrimSuffix(rest, uplinkCounterTail), true, true
+	}
+	if strings.HasSuffix(rest, downlinkCounterTail) {
+		return strings.TrimSuffix(rest, downlinkCounterTail), false, true
+	}
+	return "", false, false
+}
+
+func parseShimUserStat(name string) (tag, email string, isUp bool, ok bool) {
+	plainEmail, up, valid := parsePlainUserStat(name)
+	if !valid || !IsShimEmail(plainEmail) {
+		return "", "", false, false
+	}
+	tag, validTag := DecodeShimEmailTag(plainEmail)
+	if !validTag {
+		return "", "", false, false
+	}
+	prefix := shimEmailPrefix + rawStdEncoding.EncodeToString([]byte(tag)) + "."
+	return tag, strings.TrimPrefix(plainEmail, prefix), up, true
+}
+
+func isShimUserCounterName(name string) bool {
+	_, _, _, ok := parseShimUserStat(name)
+	return ok
+}
+
+// Keep sort imported cleanly.
+var _ = sort.Strings

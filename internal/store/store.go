@@ -156,6 +156,46 @@ func (s *Store) Path() string {
 	return s.path
 }
 
+func (s *Store) GetMeta(ctx context.Context, key string) (string, bool, error) {
+	var value string
+	var found bool
+	err := s.WithReadTx(ctx, func(tx *Tx) error {
+		var err error
+		value, found, err = tx.GetMeta(ctx, key)
+		return err
+	})
+	return value, found, err
+}
+
+func (tx *Tx) GetMeta(ctx context.Context, key string) (string, bool, error) {
+	var value string
+	err := tx.QueryRowContext(ctx, `SELECT value FROM xui_factor_meta WHERE key = ? LIMIT 1`, key).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return value, true, nil
+}
+
+func (tx *Tx) SetMeta(ctx context.Context, key, value string, now int64) error {
+	if tx.driver == DriverPostgres {
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO xui_factor_meta(key, value, updated_at)
+			VALUES(?, ?, ?)
+			ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+		`, key, value, now)
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO xui_factor_meta(key, value, updated_at)
+		VALUES(?, ?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+	`, key, value, now)
+	return err
+}
+
 func (s *Store) Close() error {
 	if s == nil || s.db == nil {
 		return nil

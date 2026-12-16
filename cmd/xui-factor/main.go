@@ -3,14 +3,21 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"github.com/PdYrust/XuiFactor/internal/cli"
 )
 
 func main() {
-	if filepath.Base(os.Args[0]) == cli.CommandName && cli.IsPrimeFactorCall(os.Args[1:]) {
+	base := filepath.Base(os.Args[0])
+	if base == cli.CommandName && cli.IsPrimeFactorCall(os.Args[1:]) {
 		execSystemFactor(os.Args[1:])
+	}
+	if (base == "xray-shim" || strings.HasPrefix(base, "xray-")) && !strings.HasPrefix(strings.Join(os.Args[1:], " "), "xray-shim") {
+		// Invoked via shim-bin/xray-linux-<arch> symlink: run transparent Xray shim directly.
+		app := cli.New(os.Stdout, os.Stderr)
+		os.Exit(app.Run(append([]string{"xray-shim"}, os.Args[1:]...)))
 	}
 	app := cli.New(os.Stdout, os.Stderr)
 	os.Exit(app.Run(os.Args[1:]))

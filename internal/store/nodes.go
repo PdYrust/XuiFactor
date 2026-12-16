@@ -62,6 +62,36 @@ func (tx *Tx) InboundHostNodeID(ctx context.Context, inboundID int64) (*int64, e
 	return nullablePtr(nodeID), nil
 }
 
+// ListLocalInboundTags returns all inbounds hosted on this panel itself (node_id IS NULL or 0).
+func (tx *Tx) ListLocalInboundTags(ctx context.Context) (map[int64]string, error) {
+	hasNodeID, err := tx.inboundHasNodeID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	query := `SELECT id, COALESCE(tag, '') FROM inbounds`
+	if hasNodeID {
+		query += ` WHERE node_id IS NULL OR node_id = 0`
+	}
+	query += ` ORDER BY id`
+	rows, err := tx.QueryContext(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[int64]string)
+	for rows.Next() {
+		var id int64
+		var tag string
+		if err := rows.Scan(&id, &tag); err != nil {
+			return nil, err
+		}
+		if tag != "" {
+			out[id] = tag
+		}
+	}
+	return out, rows.Err()
+}
+
 func (tx *Tx) ListClientInboundRefs(ctx context.Context, email string) ([]ClientInboundRef, error) {
 	hasNodeID, err := tx.inboundHasNodeID(ctx)
 	if err != nil {

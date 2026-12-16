@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"time"
+
+	"github.com/PdYrust/XuiFactor/internal/shim"
 )
 
 func (r *Runner) Run(ctx context.Context) error {
@@ -13,6 +15,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 
 	fmt.Fprintf(r.out, "run: started interval=%s database=%s\n", interval, r.cfg.DatabaseLabel())
+	r.syncShimPolicyBestEffort(ctx)
 	r.runTick(ctx)
 
 	ticker := time.NewTicker(interval)
@@ -24,9 +27,28 @@ func (r *Runner) Run(ctx context.Context) error {
 			fmt.Fprintln(r.out, "run: stopped")
 			return nil
 		case <-ticker.C:
+			r.syncShimPolicyBestEffort(ctx)
 			r.runTick(ctx)
 		}
 	}
+}
+
+func (r *Runner) syncShimPolicyBestEffort(ctx context.Context) {
+	if !r.cfg.ShimEnabled && r.cfg.ShimPolicyPath == "" {
+		return
+	}
+	path := r.cfg.ShimPolicyPath
+	if path == "" {
+		path = shim.DefaultPolicyPath
+	}
+	if _, err := SyncShimPolicy(ctx, r.store, shim.NewPolicyStore(path), r.now()); err != nil {
+		if msg := err.Error(); msg != r.lastShimError {
+			fmt.Fprintf(r.err, "shim: policy sync error: %s\n", msg)
+			r.lastShimError = msg
+		}
+		return
+	}
+	r.lastShimError = ""
 }
 
 // runTick logs a repeating error once, so a condition that persists for hours

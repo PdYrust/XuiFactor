@@ -20,6 +20,7 @@ const (
 	DefaultMissingClientGrace    = 30 * time.Second
 	DefaultDisabledRuleRetention = 7 * 24 * time.Hour
 	DefaultAuditRetention        = 30 * 24 * time.Hour
+	DefaultShimPolicyPath        = "/run/xui-factor/shim-policy.json"
 
 	BackendAuto     = "auto"
 	BackendSQLite   = "sqlite"
@@ -45,6 +46,8 @@ type Config struct {
 	AuditRetention        time.Duration
 	FactorOnManagedNode   bool
 	MultiInboundPolicy    string
+	ShimEnabled           bool
+	ShimPolicyPath        string
 }
 
 type fileConfig struct {
@@ -62,6 +65,8 @@ type fileConfig struct {
 	AuditRetention        string `json:"audit_retention"`
 	FactorOnManagedNode   *bool  `json:"factor_on_managed_node"`
 	MultiInboundPolicy    string `json:"multi_inbound_policy"`
+	ShimEnabled           *bool  `json:"shim_enabled"`
+	ShimPolicyPath        string `json:"shim_policy_path"`
 }
 
 func Defaults() Config {
@@ -78,6 +83,7 @@ func Defaults() Config {
 		DisabledRuleRetention: DefaultDisabledRuleRetention,
 		AuditRetention:        DefaultAuditRetention,
 		MultiInboundPolicy:    MultiInboundSkip,
+		ShimPolicyPath:        DefaultShimPolicyPath,
 	}
 }
 
@@ -292,6 +298,12 @@ func Load(path string) (Config, error) {
 	}
 	if raw.FactorOnManagedNode != nil {
 		cfg.FactorOnManagedNode = *raw.FactorOnManagedNode
+	}
+	if raw.ShimEnabled != nil {
+		cfg.ShimEnabled = *raw.ShimEnabled
+	}
+	if strings.TrimSpace(raw.ShimPolicyPath) != "" {
+		cfg.ShimPolicyPath = strings.TrimSpace(raw.ShimPolicyPath)
 	}
 	if strings.TrimSpace(raw.MultiInboundPolicy) != "" {
 		normalized, ok := normalizeMultiInboundPolicy(raw.MultiInboundPolicy)

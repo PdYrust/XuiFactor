@@ -13,6 +13,7 @@ import (
 	"github.com/PdYrust/XuiFactor/internal/config"
 	"github.com/PdYrust/XuiFactor/internal/engine"
 	"github.com/PdYrust/XuiFactor/internal/policy"
+	"github.com/PdYrust/XuiFactor/internal/shim"
 	"github.com/PdYrust/XuiFactor/internal/store"
 )
 
@@ -25,6 +26,7 @@ type Runner struct {
 
 	beforeCounterUpdate func(context.Context, *store.Tx, store.ActiveRuleClient, store.ClientTraffic) error
 	lastTickError       string
+	lastShimError       string
 }
 
 var ErrManagedPanel = errors.New("this panel is managed by a 3x-ui master: run XuiFactor on the master, or set factor_on_managed_node when the master does not factor these clients")
@@ -142,6 +144,8 @@ func (r *Runner) Tick(ctx context.Context) (TickResult, error) {
 
 		var allRefs map[int64][]store.ClientInboundRef
 		var allSavedNodes map[store.RuleClientNodeKey]store.RuleClientNode
+		var localInboundTags map[int64]string
+		shimTable := activeShimTable(r.cfg)
 		if len(trafficIDs) > 0 {
 			allRefs, err = tx.ListAllClientInboundRefs(ctx)
 			if err != nil {
@@ -150,6 +154,12 @@ func (r *Runner) Tick(ctx context.Context) (TickResult, error) {
 			allSavedNodes, err = tx.ListAllRuleClientNodes(ctx)
 			if err != nil {
 				return err
+			}
+			if shimTable != nil {
+				localInboundTags, err = tx.ListLocalInboundTags(ctx)
+				if err != nil {
+					return err
+				}
 			}
 		}
 
@@ -162,6 +172,8 @@ func (r *Runner) Tick(ctx context.Context) (TickResult, error) {
 				overridesByTraffic[trafficID],
 				allRefs[trafficID],
 				allSavedNodes,
+				shimTable,
+				localInboundTags,
 				now,
 			)
 			if err != nil {
@@ -356,6 +368,8 @@ func (r *Runner) tickClient(
 	overrides []store.OverridePolicy,
 	refs []store.ClientInboundRef,
 	allSavedNodes map[store.RuleClientNodeKey]store.RuleClientNode,
+	shimTable *shim.CompiledTable,
+	localInboundTags map[int64]string,
 	now int64,
 ) (targetResult, error) {
 	primary := targets[0]
@@ -489,6 +503,11 @@ func (r *Runner) tickClient(
 			if ref.NodeID == nil || *ref.NodeID <= 0 {
 				localInbounds = append(localInbounds, ref.InboundID)
 			}
+		}
+		if shimOwnsLocalHost(shimTable, localInboundTags, localInbounds, validTargets, current.Email) {
+			// Local inbounds are factored directly by the live gRPC shim; keep
+			// sidecar baselines synced without applying any duplicate extra bytes.
+			return targetResult{Active: true, Baselined: 1, Missing: missingCount}, nil
 		}
 		decision, err := policy.DecideHostForInbounds(current, nil, localInbounds, validTargets, excludes, overrides, policyMode)
 		if err != nil {
@@ -639,10 +658,16 @@ func (r *Runner) tickClient(
 			}
 		}
 
+		// If remote nodes had traffic, we already have an apply rule; if only local
+		// traffic exists, the local block below decides whether shim owns it.
+
 		// Factor local slice (remainder of client_traffics not attributed to any node).
 		localDeltaUp := rawUpDelta - sumNodeUp
 		localDeltaDown := rawDownDelta - sumNodeDown
-		if len(localInbounds) > 0 || localDeltaUp > 0 || localDeltaDown > 0 {
+		if shimOwnsLocalHost(shimTable, localInboundTags, localInbounds, validTargets, current.Email) {
+			// Local inbounds are factored directly by the live gRPC shim; remote
+			// nodes are still factored above via node_client_traffics.
+		} else if len(localInbounds) > 0 || localDeltaUp > 0 || localDeltaDown > 0 {
 			localDecision, err := policy.DecideHostForInbounds(current, nil, localInbounds, validTargets, excludes, overrides, policyMode)
 			if err != nil {
 				if errors.Is(err, policy.ErrAmbiguousEffectiveTarget) {

@@ -27,9 +27,21 @@ while [ "$#" -gt 0 ]; do
 	shift
 done
 
+remove_shim_if_installed() {
+	bin_path=$(stage_path "$BIN_DIR/$BINARY_NAME")
+	if [ ! -x "$bin_path" ]; then
+		return 0
+	fi
+	if [ -f "$(stage_path "$SYSTEMD_DIR/x-ui.service.d/xui-factor-shim.conf")" ]; then
+		"$bin_path" shim disable >/dev/null 2>&1 || true
+		info "disabled Xray shim"
+	fi
+}
+
 main() {
 	require_root
 	require_linux
+	remove_shim_if_installed
 	disable_and_stop_service
 	remove_systemd_service
 	remove_command_link
