@@ -17,8 +17,8 @@ Repository: https://github.com/PdYrust/XuiFactor
 Download the release archive that matches the server architecture, then install from the extracted package:
 
 ```sh
-tar -xzf xui-factor_v0.6.0_linux_amd64.tar.gz
-cd xui-factor_v0.6.0_linux_amd64
+tar -xzf xui-factor_v0.6.1_linux_amd64.tar.gz
+cd xui-factor_v0.6.1_linux_amd64
 sudo ./scripts/install.sh
 ```
 
@@ -62,7 +62,7 @@ Database backends are selected with `database_backend` and `database_dsn`:
 - `sqlite`: use `database_path`.
 - `postgres`: use `database_dsn`, for example `postgres://x-ui:password@127.0.0.1:5432/x-ui?sslmode=disable`. When `database_dsn` is empty, `XUI_DB_DSN` is used.
 
-On `auto` without a configured DSN, XuiFactor resolves the backend the same way 3x-ui does: PostgreSQL is used only when `XUI_DB_TYPE` is `postgres` (or `postgresql`, `pg`), and the connection string comes from `XUI_DB_DSN`. Both values are read from the process environment first and then from the panel service environment file (`/etc/default/x-ui`, `/etc/conf.d/x-ui`, or `/etc/sysconfig/x-ui`, depending on the distro), so the daemon and one-off commands detect a PostgreSQL panel without extra configuration. A leftover `XUI_DB_DSN` on a SQLite panel is ignored. Unknown `database_backend` values are rejected.
+On `auto` without a configured DSN, XuiFactor resolves the backend the same way 3x-ui does: PostgreSQL is used only when `XUI_DB_TYPE` is `postgres` (or `postgresql`, `pg`), and the connection string comes from `XUI_DB_DSN`. On SQLite, when `database_path` is not explicitly set, `XUI_DB_FOLDER` relocates `x-ui.db` automatically. All of `XUI_DB_TYPE`, `XUI_DB_DSN`, and `XUI_DB_FOLDER` are read from the process environment first and then from the panel service environment file (`/etc/default/x-ui`, `/etc/conf.d/x-ui`, or `/etc/sysconfig/x-ui`, depending on the distro), so the daemon and one-off commands match the panel without extra configuration. A leftover `XUI_DB_DSN` on a SQLite panel is ignored. Unknown `database_backend` values are rejected.
 
 The installer creates the config file with mode `0600` because `database_dsn` can hold a password. Commands print the DSN with the password redacted.
 
@@ -300,7 +300,7 @@ journalctl -u xui-factor.service -f
 
 The service runs `xui-factor run` in daemon mode and polls at the interval configured in `/etc/xui-factor/config.json`.
 
-Each tick runs in one write transaction. On SQLite the transaction holds the database write lock, so the panel waits up to its busy timeout. On PostgreSQL the tick locks only the traffic rows of the clients it factors and never waits for a row the panel is writing: that client is reported as `deferred`, its baseline stays unchanged, and the next tick factors the full delta. This keeps ticks from deadlocking with the panel's traffic jobs. `busy_timeout` bounds how long XuiFactor waits for any other lock.
+Each tick runs in one write transaction. On SQLite the transaction holds the database write lock, so the panel waits up to its busy timeout, and coordinates with the panel's `.maintenance-lock` file when present so exclusive maintenance windows pause ticks cleanly. On PostgreSQL the tick acquires the panel's shared maintenance advisory locks, skips writes while a restore or maintenance fence is active, locks only the traffic rows of the clients it factors, and never waits for a row the panel is writing: that client is reported as `deferred`, its baseline stays unchanged, and the next tick factors the full delta. This keeps ticks from deadlocking with the panel's traffic jobs or interfering with restores. `busy_timeout` bounds how long XuiFactor waits for any other lock.
 
 A tick error that repeats is logged once; `tick: recovered` is logged when ticks succeed again.
 

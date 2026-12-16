@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -596,6 +597,90 @@ func TestPanelRoleDetectsMasterAndManagedPanel(t *testing.T) {
 	}
 	if role.Name() != "node" || !role.Managed {
 		t.Fatalf("role = %#v, want a managed node", role)
+	}
+}
+
+func TestSQLiteMaintenanceLockBlocksWritesAndAllowsSharedLease(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "x-ui.db")
+	createTestSchema(t, dbPath)
+
+	st, err := Open(ctx, dbPath, time.Second)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	// When no maintenance lock file exists, writes succeed without creating one.
+	if err := st.WithImmediateTx(ctx, func(tx *Tx) error { return nil }); err != nil {
+		t.Fatalf("write without lock file: %v", err)
+	}
+	lockPath := dbPath + ".maintenance-lock"
+	if _, err := os.Stat(lockPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("write should not create %s when absent", lockPath)
+	}
+
+	// A shared flock matches a running 3x-ui panel and must permit writes.
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatalf("create maintenance lock: %v", err)
+	}
+	defer lockFile.Close()
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
+		t.Fatalf("acquire shared lock: %v", err)
+	}
+	if err := st.WithImmediateTx(ctx, func(tx *Tx) error { return nil }); err != nil {
+		t.Fatalf("write under shared maintenance lock: %v", err)
+	}
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatalf("release shared lock: %v", err)
+	}
+
+	// An exclusive flock blocks writes immediately with ErrPanelMaintenance.
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("acquire exclusive lock: %v", err)
+	}
+	err = st.WithImmediateTx(ctx, func(tx *Tx) error {
+		t.Fatal("write callback must not execute while exclusive maintenance lock is held")
+		return nil
+	})
+	if !errors.Is(err, ErrPanelMaintenance) {
+		t.Fatalf("write under exclusive lock = %v, want ErrPanelMaintenance", err)
+	}
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatalf("release exclusive lock: %v", err)
+	}
+
+	// Once released, writes resume normally.
+	if err := st.WithImmediateTx(ctx, func(tx *Tx) error { return nil }); err != nil {
+		t.Fatalf("write after exclusive lock released: %v", err)
+	}
+}
+
+func TestSQLiteMaintenanceLockWorksWithFileURI(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "x-ui.db")
+	createTestSchema(t, dbPath)
+
+	st, err := Open(ctx, "file:"+dbPath, time.Second)
+	if err != nil {
+		t.Fatalf("open file URI store: %v", err)
+	}
+	defer st.Close()
+
+	lockFile, err := os.OpenFile(dbPath+".maintenance-lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatalf("create lock file: %v", err)
+	}
+	defer lockFile.Close()
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("acquire exclusive lock: %v", err)
+	}
+	defer syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+
+	err = st.WithImmediateTx(ctx, func(tx *Tx) error { return nil })
+	if !errors.Is(err, ErrPanelMaintenance) {
+		t.Fatalf("file URI write under exclusive lock = %v, want ErrPanelMaintenance", err)
 	}
 }
 

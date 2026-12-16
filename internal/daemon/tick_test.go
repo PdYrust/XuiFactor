@@ -5,8 +5,10 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1327,6 +1329,119 @@ func TestRunTickLogsRepeatedErrorOnce(t *testing.T) {
 	if !strings.Contains(out.String(), "tick: recovered") {
 		t.Fatalf("expected recovery log, got %q", out.String())
 	}
+}
+
+func TestTickCapsFactoredCountersAtPanelTrafficMax(t *testing.T) {
+	ctx := context.Background()
+	const trafficMax = int64(9_000_000_000_000_000_000)
+
+	h := newTickHarness(t, []testTraffic{
+		{id: 1, inboundID: 1, email: "capped@example.com", up: trafficMax - 100, down: 50},
+		{id: 2, inboundID: 1, email: "normal@example.com", up: 100, down: 200},
+	})
+	defer h.store.Close()
+
+	if _, err := h.engine.Enable(ctx, engine.EnableRequest{Email: "capped@example.com", Factor: "5"}); err != nil {
+		t.Fatalf("enable capped: %v", err)
+	}
+	if _, err := h.engine.Enable(ctx, engine.EnableRequest{Email: "normal@example.com", Factor: "5"}); err != nil {
+		t.Fatalf("enable normal: %v", err)
+	}
+
+	setCounters(t, h.dbPath, 1, trafficMax-90, 60)
+	setCounters(t, h.dbPath, 2, 110, 220)
+
+	result, err := h.runner.Tick(ctx)
+	if err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+	if result.Applied != 2 {
+		t.Fatalf("applied = %d, want 2", result.Applied)
+	}
+
+	var up1, down1 int64
+	db := openTickDB(t, h.dbPath)
+	defer db.Close()
+	if err := db.QueryRow(`SELECT up, down FROM client_traffics WHERE id = 1`).Scan(&up1, &down1); err != nil {
+		t.Fatalf("read capped counters: %v", err)
+	}
+	if up1 != trafficMax-75 || down1 != 75 {
+		t.Fatalf("capped counters = up=%d down=%d, want up=%d down=75", up1, down1, trafficMax-75)
+	}
+	if up1+down1 > trafficMax {
+		t.Fatalf("capped up+down = %d exceeds panel TrafficMax %d", up1+down1, trafficMax)
+	}
+	assertCounters(t, h.dbPath, 2, 150, 300)
+}
+
+func TestCapFactoredCounters(t *testing.T) {
+	const max = int64(9_000_000_000_000_000_000)
+	cases := []struct {
+		name                               string
+		curUp, curDown, extraUp, extraDown int64
+		wantUp, wantDown                   int64
+	}{
+		{"below the cap", 100, 200, 50, 80, 150, 280},
+		{"upload fills the remaining room", max - 100, 50, 400, 0, max - 50, 50},
+		{"download fills the remaining room", max - 100, 50, 0, 400, max - 100, 100},
+		{"both directions split the remaining room proportionally", max - 100, 50, 60, 400, max - 94, 94},
+		{"already at the cap", max, 0, 10, 10, max, 0},
+		{"oversized extra cannot overflow", max - 10, 5, max, max, max - 8, 8},
+		{"no extra traffic", 10, 20, 0, 0, 10, 20},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			up, down := capFactoredCounters(tc.curUp, tc.curDown, tc.extraUp, tc.extraDown)
+			if up != tc.wantUp || down != tc.wantDown {
+				t.Fatalf("capFactoredCounters(%d, %d, %d, %d) = (%d, %d), want (%d, %d)",
+					tc.curUp, tc.curDown, tc.extraUp, tc.extraDown, up, down, tc.wantUp, tc.wantDown)
+			}
+			if up < tc.curUp || down < tc.curDown {
+				t.Fatalf("counters decreased: up %d -> %d, down %d -> %d", tc.curUp, up, tc.curDown, down)
+			}
+			if up+down > max {
+				t.Fatalf("up+down = %d exceeds the cap %d", up+down, max)
+			}
+		})
+	}
+}
+
+func TestTickDefersDuringSQLitePanelMaintenance(t *testing.T) {
+	ctx := context.Background()
+	h := newTickHarness(t, []testTraffic{{id: 1, inboundID: 1, email: "user@example.com", up: 100, down: 200}})
+	defer h.store.Close()
+
+	if _, err := h.engine.Enable(ctx, engine.EnableRequest{Email: "user@example.com", Factor: "2"}); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	setCounters(t, h.dbPath, 1, 110, 220)
+
+	lockFile, err := os.OpenFile(h.dbPath+".maintenance-lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatalf("create maintenance lock: %v", err)
+	}
+	defer lockFile.Close()
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("acquire exclusive maintenance lock: %v", err)
+	}
+
+	if _, err := h.runner.Tick(ctx); !errors.Is(err, store.ErrPanelMaintenance) {
+		t.Fatalf("tick during SQLite maintenance = %v, want ErrPanelMaintenance", err)
+	}
+	assertCounters(t, h.dbPath, 1, 110, 220)
+
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatalf("release exclusive maintenance lock: %v", err)
+	}
+
+	result, err := h.runner.Tick(ctx)
+	if err != nil {
+		t.Fatalf("tick after SQLite maintenance: %v", err)
+	}
+	if result.Applied != 1 {
+		t.Fatalf("result = %#v, want deferred delta applied after maintenance", result)
+	}
+	assertCounters(t, h.dbPath, 1, 120, 240)
 }
 
 // setMasterPush records client usage pushed by a master, as the panel stores it

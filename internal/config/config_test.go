@@ -285,3 +285,78 @@ func TestDatabaseLabelRedactsDSN(t *testing.T) {
 		t.Fatalf("label leaked the password: %s", label)
 	}
 }
+
+func TestDatabaseFolderFallbackFromEnvAndPanelFile(t *testing.T) {
+	original := panelEnvFilePaths
+	panelEnvFilePaths = nil
+	t.Cleanup(func() { panelEnvFilePaths = original })
+
+	t.Setenv("XUI_DB_TYPE", "")
+	t.Setenv("XUI_DB_DSN", "")
+
+	envFolder := filepath.Join(t.TempDir(), "env-db")
+	t.Setenv("XUI_DB_FOLDER", envFolder)
+	cfg, err := Load(filepath.Join(t.TempDir(), "missing.json"))
+	if err != nil {
+		t.Fatalf("load with env XUI_DB_FOLDER: %v", err)
+	}
+	wantEnvPath := filepath.Join(envFolder, "x-ui.db")
+	if cfg.ResolvedBackend() != BackendSQLite || cfg.DatabasePath != wantEnvPath {
+		t.Fatalf("env folder = backend %s path %q, want sqlite %q", cfg.ResolvedBackend(), cfg.DatabasePath, wantEnvPath)
+	}
+
+	// An explicit database_path in config.json wins over XUI_DB_FOLDER.
+	explicitPath := filepath.Join(t.TempDir(), "explicit.db")
+	configPath := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(configPath, []byte(`{"database_path":"`+explicitPath+`"}`), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err = Load(configPath)
+	if err != nil {
+		t.Fatalf("load explicit path: %v", err)
+	}
+	if cfg.DatabasePath != explicitPath {
+		t.Fatalf("explicit database_path = %q, want %q", cfg.DatabasePath, explicitPath)
+	}
+
+	// Without process env or explicit path, XUI_DB_FOLDER comes from the panel env file.
+	t.Setenv("XUI_DB_FOLDER", "")
+	panelFolder := filepath.Join(t.TempDir(), "panel-db")
+	panelFile := filepath.Join(t.TempDir(), "x-ui")
+	if err := os.WriteFile(panelFile, []byte("export XUI_DB_FOLDER=\""+panelFolder+"\"\n"), 0o644); err != nil {
+		t.Fatalf("write panel env: %v", err)
+	}
+	panelEnvFilePaths = []string{panelFile}
+
+	cfg, err = Load(filepath.Join(t.TempDir(), "missing.json"))
+	if err != nil {
+		t.Fatalf("load with panel XUI_DB_FOLDER: %v", err)
+	}
+	wantPanelPath := filepath.Join(panelFolder, "x-ui.db")
+	if cfg.DatabasePath != wantPanelPath {
+		t.Fatalf("panel XUI_DB_FOLDER path = %q, want %q", cfg.DatabasePath, wantPanelPath)
+	}
+
+	// XUI_DB_FOLDER is ignored when XUI_DB_TYPE=postgres is active.
+	t.Setenv("XUI_DB_TYPE", "postgres")
+	t.Setenv("XUI_DB_DSN", "postgres://env@127.0.0.1/xui")
+	cfg, err = Load(filepath.Join(t.TempDir(), "missing.json"))
+	if err != nil {
+		t.Fatalf("load postgres with XUI_DB_FOLDER: %v", err)
+	}
+	if cfg.ResolvedBackend() != BackendPostgres {
+		t.Fatalf("backend = %s, want postgres", cfg.ResolvedBackend())
+	}
+
+	// The packaged default config leaves database_path unset so XUI_DB_FOLDER applies.
+	t.Setenv("XUI_DB_TYPE", "")
+	t.Setenv("XUI_DB_DSN", "")
+	t.Setenv("XUI_DB_FOLDER", envFolder)
+	cfg, err = Load(filepath.Join("..", "..", "config", "config.json"))
+	if err != nil {
+		t.Fatalf("load packaged config: %v", err)
+	}
+	if cfg.DatabasePath != wantEnvPath {
+		t.Fatalf("packaged config path = %q, want %q", cfg.DatabasePath, wantEnvPath)
+	}
+}

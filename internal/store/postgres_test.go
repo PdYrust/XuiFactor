@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"os/exec"
 	"strings"
@@ -532,6 +533,105 @@ func TestPostgresWriteProbe(t *testing.T) {
 	}
 	if leftover != "" {
 		t.Fatalf("probe table left behind: %s", leftover)
+	}
+}
+
+func TestPostgresMaintenanceFenceBlocksWritesAndAllowsSharedRuntime(t *testing.T) {
+	st, ctx := openPostgresTestStore(t)
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+
+	const (
+		panelMaintenanceKey     = int64(0x3378756964626d74)
+		panelMaintenanceWorkKey = int64(0x3378756964626d75)
+	)
+
+	raw, err := sql.Open("pgx", requirePostgresDSN(t))
+	if err != nil {
+		t.Fatalf("open raw postgres connection: %v", err)
+	}
+	defer raw.Close()
+
+	// A shared lease matches a healthy running 3x-ui panel and must permit writes.
+	shared, err := raw.Conn(ctx)
+	if err != nil {
+		t.Fatalf("reserve shared lease connection: %v", err)
+	}
+	defer shared.Close()
+	if _, err := shared.ExecContext(ctx, `SELECT pg_advisory_lock_shared($1)`, panelMaintenanceKey); err != nil {
+		t.Fatalf("acquire shared panel lease: %v", err)
+	}
+	if err := st.WithImmediateTx(ctx, func(tx *Tx) error { return nil }); err != nil {
+		t.Fatalf("write under shared panel lease: %v", err)
+	}
+	if _, err := shared.ExecContext(ctx, `SELECT pg_advisory_unlock_shared($1)`, panelMaintenanceKey); err != nil {
+		t.Fatalf("release shared panel lease: %v", err)
+	}
+
+	// An exclusive maintenance lease (restore/migrate) must reject writes immediately.
+	if _, err := shared.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, panelMaintenanceKey); err != nil {
+		t.Fatalf("acquire exclusive panel lease: %v", err)
+	}
+	defer func() {
+		_, _ = shared.ExecContext(context.Background(), `SELECT pg_advisory_unlock($1)`, panelMaintenanceKey)
+	}()
+
+	err = st.WithImmediateTx(ctx, func(tx *Tx) error {
+		t.Fatal("write callback must not execute during panel maintenance")
+		return nil
+	})
+	if !errors.Is(err, ErrPanelMaintenance) {
+		t.Fatalf("write during exclusive maintenance = %v, want ErrPanelMaintenance", err)
+	}
+	if err := st.ProbeWrite(ctx); !errors.Is(err, ErrPanelMaintenance) {
+		t.Fatalf("probe during exclusive maintenance = %v, want ErrPanelMaintenance", err)
+	}
+
+	if _, err := shared.ExecContext(ctx, `SELECT pg_advisory_unlock($1)`, panelMaintenanceKey); err != nil {
+		t.Fatalf("release exclusive panel lease: %v", err)
+	}
+
+	// An exclusive work fence must also reject writes immediately.
+	if _, err := shared.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, panelMaintenanceWorkKey); err != nil {
+		t.Fatalf("acquire exclusive work fence: %v", err)
+	}
+	err = st.WithImmediateTx(ctx, func(tx *Tx) error {
+		t.Fatal("write callback must not execute while work fence is held")
+		return nil
+	})
+	if !errors.Is(err, ErrPanelMaintenance) {
+		t.Fatalf("write during exclusive work fence = %v, want ErrPanelMaintenance", err)
+	}
+	if _, err := shared.ExecContext(ctx, `SELECT pg_advisory_unlock($1)`, panelMaintenanceWorkKey); err != nil {
+		t.Fatalf("release exclusive work fence: %v", err)
+	}
+
+	// Pending restore marker must block writes even after locks are released.
+	if _, err := raw.ExecContext(ctx, `CREATE SCHEMA IF NOT EXISTS xui_maintenance`); err != nil {
+		t.Fatalf("create maintenance schema: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = raw.ExecContext(context.Background(), `DROP SCHEMA IF EXISTS xui_maintenance CASCADE`)
+	})
+	if _, err := raw.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS xui_maintenance.restore_pending (id INTEGER PRIMARY KEY, app_schema TEXT NOT NULL)`); err != nil {
+		t.Fatalf("create restore_pending table: %v", err)
+	}
+	if _, err := raw.ExecContext(ctx, `INSERT INTO xui_maintenance.restore_pending (id, app_schema) VALUES (1, current_schema()) ON CONFLICT (id) DO NOTHING`); err != nil {
+		t.Fatalf("insert restore_pending: %v", err)
+	}
+	err = st.WithImmediateTx(ctx, func(tx *Tx) error {
+		t.Fatal("write callback must not execute while restore is pending")
+		return nil
+	})
+	if !errors.Is(err, ErrPanelMaintenance) {
+		t.Fatalf("write while restore pending = %v, want ErrPanelMaintenance", err)
+	}
+	if _, err := raw.ExecContext(ctx, `DELETE FROM xui_maintenance.restore_pending`); err != nil {
+		t.Fatalf("clear restore_pending: %v", err)
+	}
+	if err := st.WithImmediateTx(ctx, func(tx *Tx) error { return nil }); err != nil {
+		t.Fatalf("write after restore_pending cleared: %v", err)
 	}
 }
 

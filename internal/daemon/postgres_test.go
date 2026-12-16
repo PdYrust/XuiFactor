@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -190,5 +191,59 @@ func TestPostgresTickDefersClientLockedByPanel(t *testing.T) {
 	}
 	if up != 320 || down != 240 {
 		t.Fatalf("counters = up %d down %d, want 320/240", up, down)
+	}
+}
+
+func TestPostgresTickDefersDuringPanelMaintenance(t *testing.T) {
+	ctx := context.Background()
+	raw, st := openPostgresTickStore(t)
+
+	svc := engine.New(st)
+	if _, err := svc.Enable(ctx, engine.EnableRequest{Email: "user@example.com", Factor: "2"}); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	if _, err := raw.ExecContext(ctx, `UPDATE client_traffics SET up = 110, down = 220 WHERE id = 1`); err != nil {
+		t.Fatalf("advance counters: %v", err)
+	}
+
+	const panelMaintenanceKey = int64(0x3378756964626d74)
+	panel, err := raw.Conn(ctx)
+	if err != nil {
+		t.Fatalf("reserve panel connection: %v", err)
+	}
+	defer panel.Close()
+	if _, err := panel.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, panelMaintenanceKey); err != nil {
+		t.Fatalf("acquire exclusive maintenance lock: %v", err)
+	}
+
+	runner := New(st, postgresTickConfig(), nil, nil)
+	if _, err := runner.Tick(ctx); !errors.Is(err, store.ErrPanelMaintenance) {
+		t.Fatalf("tick during maintenance = %v, want ErrPanelMaintenance", err)
+	}
+
+	var up, down int64
+	if err := raw.QueryRowContext(ctx, `SELECT up, down FROM client_traffics WHERE id = 1`).Scan(&up, &down); err != nil {
+		t.Fatalf("read counters: %v", err)
+	}
+	if up != 110 || down != 220 {
+		t.Fatalf("counters changed during maintenance: up=%d down=%d", up, down)
+	}
+
+	if _, err := panel.ExecContext(ctx, `SELECT pg_advisory_unlock($1)`, panelMaintenanceKey); err != nil {
+		t.Fatalf("release exclusive maintenance lock: %v", err)
+	}
+
+	result, err := runner.Tick(ctx)
+	if err != nil {
+		t.Fatalf("tick after maintenance: %v", err)
+	}
+	if result.Applied != 1 {
+		t.Fatalf("result = %#v, want deferred delta applied after maintenance", result)
+	}
+	if err := raw.QueryRowContext(ctx, `SELECT up, down FROM client_traffics WHERE id = 1`).Scan(&up, &down); err != nil {
+		t.Fatalf("read counters after recovery: %v", err)
+	}
+	if up != 120 || down != 240 {
+		t.Fatalf("counters = up %d down %d, want 120/240", up, down)
 	}
 }

@@ -419,6 +419,52 @@ func TestReconcileOrphansMismatchedIdentityWithoutCounterChange(t *testing.T) {
 	assertBulkCounters(t, dbPath, 1, 110, 220)
 }
 
+func TestReconcileOrphansDetachedSingleUserRule(t *testing.T) {
+	ctx := context.Background()
+	inboundID := int64(1)
+	svc, st, dbPath := newBulkService(t, []bulkTraffic{
+		{id: 1, inboundID: 1, enable: 1, email: "detached@example.com", up: 100, down: 200},
+	})
+	defer st.Close()
+
+	if _, err := svc.Enable(ctx, EnableRequest{Email: "detached@example.com", InboundID: &inboundID, Factor: "2"}); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	ruleID := firstActiveSingleRuleID(t, dbPath)
+
+	// 3x-ui 3.x detaches a client by removing its client_inbounds rows while
+	// keeping both clients and client_traffics intact.
+	db := openBulkDB(t, dbPath)
+	execBulkSQL(t, db, `DELETE FROM client_inbounds WHERE client_id = 1`)
+	db.Close()
+
+	dryRun, err := svc.Reconcile(ctx, ReconcileRequest{DryRun: true})
+	if err != nil {
+		t.Fatalf("reconcile dry-run: %v", err)
+	}
+	if dryRun.Orphaned != 1 || dryRun.Reconciled != 1 {
+		t.Fatalf("dry-run = %#v, want orphaned 1 reconciled 1", dryRun)
+	}
+	if countBulkRules(t, dbPath, store.StateActive) != 1 {
+		t.Fatalf("dry-run mutated active rules")
+	}
+
+	result, err := svc.Reconcile(ctx, ReconcileRequest{})
+	if err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if result.Orphaned != 1 || result.Reconciled != 1 {
+		t.Fatalf("result = %#v, want orphaned 1 reconciled 1", result)
+	}
+	if got := countBulkRules(t, dbPath, store.StateOrphaned); got != 1 {
+		t.Fatalf("orphaned rules = %d, want 1", got)
+	}
+	if !bulkRuleClientMissing(t, dbPath, ruleID, 1) {
+		t.Fatalf("detached rule client was not marked missing")
+	}
+	assertBulkCounters(t, dbPath, 1, 100, 200)
+}
+
 func TestReconcileOrphansDisabledSingleRuleByDefault(t *testing.T) {
 	ctx := context.Background()
 	svc, st, dbPath := newBulkService(t, []bulkTraffic{{id: 1, inboundID: 1, enable: 1, email: "disabled@example.com", up: 100, down: 200}})

@@ -226,6 +226,16 @@ func reconcileSingleRule(ctx context.Context, tx *store.Tx, rule store.Rule, sco
 		}
 		return orphanRule(ctx, tx, rule, now, dryRun, fmt.Sprintf("traffic id %d no longer matches email identity", rc.TrafficID))
 	}
+	attached, err := tx.ClientHasInboundMembership(ctx, current.Email)
+	if err != nil {
+		return ReconcileResult{}, err
+	}
+	if !attached {
+		if err := markRuleClientMissing(ctx, tx, rule.ID, rc, now, dryRun); err != nil {
+			return ReconcileResult{}, err
+		}
+		return orphanRule(ctx, tx, rule, now, dryRun, fmt.Sprintf("traffic id %d is not attached to any inbound", rc.TrafficID))
+	}
 	if rc.MissingAt != nil {
 		if dryRun {
 			return ReconcileResult{Reconciled: 1}, nil

@@ -2,6 +2,23 @@
 
 All notable changes to XuiFactor are documented in this file.
 
+## v0.6.1 - Stable
+
+### Added
+
+- Automatic SQLite `XUI_DB_FOLDER` discovery from the process environment and panel service environment files (`/etc/default/x-ui`, `/etc/conf.d/x-ui`, `/etc/sysconfig/x-ui`). Explicit `database_path` and `--database` keep precedence, and the default config leaves `database_path` unset so relocated SQLite panels work out of the box.
+- Panel maintenance coordination for both backends: on PostgreSQL, write transactions and write probes acquire the panel's shared maintenance advisory locks and refuse writes while `xui_maintenance.restore_pending` is set; on SQLite, write transactions join the panel's `.maintenance-lock` file when present without creating it.
+
+### Fixed
+
+- Factored counters now cap `up + down` at 3x-ui's `TrafficMax` (`9_000_000_000_000_000_000`), splitting remaining headroom proportionally when needed so SQLite `up + down` never overflows to `REAL` and a single near-cap client cannot abort ticks for other clients.
+- Reconcile now orphans active single-user rules whose client has been detached from all inbounds (its `client_inbounds` rows were removed while `clients` and `client_traffics` remain).
+
+### Changed
+
+- Verified against 3x-ui v3.12.0 on both SQLite and PostgreSQL.
+- Release metadata, package examples, and workflow defaults updated to v0.6.1.
+
 ## v0.6.0 - Stable
 
 ### Added

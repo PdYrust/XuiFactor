@@ -3,8 +3,13 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 const (
@@ -18,6 +23,13 @@ type queryFunc func(ctx context.Context, query string, args ...any) (*sql.Rows, 
 
 // Serializes xui-factor writers on PostgreSQL the way BEGIN IMMEDIATE does on SQLite.
 const postgresAdvisoryLockKey = int64(0x58554946_4143544F) // XUIFACTO
+
+// Shared advisory keys acquired by 3x-ui writers to fence database maintenance.
+const (
+	postgresPanelMaintenanceKey     = int64(0x3378756964626d74)
+	postgresPanelMaintenanceWorkKey = postgresPanelMaintenanceKey + 1
+	postgresRestorePendingTable     = "xui_maintenance.restore_pending"
+)
 
 const migrationIDPlaceholder = "__ID_COLUMN__"
 
@@ -137,12 +149,83 @@ func (s *Store) ProbeWrite(ctx context.Context) error {
 		return wrapDatabaseError("database write probe", err)
 	}
 	defer conn.ExecContext(context.Background(), "ROLLBACK")
+	if err := acquirePostgresMaintenanceFence(ctx, conn); err != nil {
+		return err
+	}
 	for _, statement := range statements {
 		if _, err := conn.ExecContext(ctx, statement); err != nil {
 			return wrapDatabaseError("database write probe", err)
 		}
 	}
 	return nil
+}
+
+func acquirePostgresMaintenanceFence(ctx context.Context, conn *sql.Conn) error {
+	var restoreExists bool
+	if err := conn.QueryRowContext(ctx, "SELECT to_regclass($1) IS NOT NULL", postgresRestorePendingTable).Scan(&restoreExists); err != nil {
+		return wrapDatabaseError("check panel restore state", err)
+	}
+	if restoreExists {
+		var pending bool
+		if err := conn.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM "+postgresRestorePendingTable+" WHERE app_schema IS NOT DISTINCT FROM current_schema())").Scan(&pending); err != nil {
+			return wrapDatabaseError("check panel restore state", err)
+		}
+		if pending {
+			return ErrPanelMaintenance
+		}
+	}
+	for _, key := range []int64{postgresPanelMaintenanceKey, postgresPanelMaintenanceWorkKey} {
+		var locked bool
+		if err := conn.QueryRowContext(ctx, "SELECT pg_try_advisory_xact_lock_shared($1)", key).Scan(&locked); err != nil {
+			return wrapDatabaseError("acquire panel maintenance lock", err)
+		}
+		if !locked {
+			return ErrPanelMaintenance
+		}
+	}
+	return nil
+}
+
+// acquireSQLiteMaintenanceLease joins 3x-ui's shared file lock when present so
+// an exclusive panel maintenance window blocks XuiFactor writes cleanly.
+func acquireSQLiteMaintenanceLease(path string) (func(), error) {
+	target := sqliteFilesystemPath(path)
+	if target == "" {
+		return nil, nil
+	}
+	if resolved, err := filepath.EvalSymlinks(target); err == nil {
+		target = resolved
+	}
+	lockPath := target + ".maintenance-lock"
+	file, err := os.Open(lockPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
+		_ = file.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return nil, ErrPanelMaintenance
+		}
+		return nil, err
+	}
+	return func() {
+		_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+		_ = file.Close()
+	}, nil
+}
+
+func sqliteFilesystemPath(raw string) string {
+	path := strings.TrimSpace(raw)
+	if path == "" || path == ":memory:" {
+		return ""
+	}
+	if u, err := url.Parse(path); err == nil && u.Scheme == "file" {
+		return u.Path
+	}
+	return path
 }
 
 func (tx *Tx) insertReturningID(ctx context.Context, query string, args ...any) (int64, error) {

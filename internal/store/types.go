@@ -32,13 +32,17 @@ const (
 	EventOverrideDisable = "override_disabled"
 )
 
+// Mirrors 3x-ui's TrafficMax cap so SQLite up + down never overflows int64 to REAL.
+const TrafficMax = int64(9_000_000_000_000_000_000)
+
 var (
-	ErrNotFound  = errors.New("not found")
-	ErrAmbiguous = errors.New("ambiguous match")
-	ErrConflict  = errors.New("conflict")
-	ErrSchema    = errors.New("schema validation failed")
-	ErrRace      = errors.New("compare-and-swap update failed")
-	ErrLocked    = errors.New("row is locked by another writer")
+	ErrNotFound         = errors.New("not found")
+	ErrAmbiguous        = errors.New("ambiguous match")
+	ErrConflict         = errors.New("conflict")
+	ErrSchema           = errors.New("schema validation failed")
+	ErrRace             = errors.New("compare-and-swap update failed")
+	ErrLocked           = errors.New("row is locked by another writer")
+	ErrPanelMaintenance = errors.New("panel database maintenance is in progress")
 )
 
 type ClientTraffic struct {

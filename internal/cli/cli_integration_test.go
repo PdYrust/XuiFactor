@@ -1012,6 +1012,55 @@ func TestCLIStatusAndAuditUseReadOnlyDatabase(t *testing.T) {
 	}
 }
 
+func TestCLIDoctorAndTickUsePanelDatabaseFolder(t *testing.T) {
+	dir := t.TempDir()
+	dbFolder := filepath.Join(dir, "relocated-xui")
+	if err := os.MkdirAll(dbFolder, 0o755); err != nil {
+		t.Fatalf("create db folder: %v", err)
+	}
+	dbPath := filepath.Join(dbFolder, "x-ui.db")
+	createCLITestSchema(t, dbPath)
+	insertCLITestTraffic(t, dbPath, 1, 1, "folder@example.com", 100, 200)
+
+	configPath := filepath.Join(dir, "config.json")
+	cfgData := `{
+  "database_backend": "auto",
+  "backup_dir": "` + filepath.Join(dir, "backups") + `"
+}`
+	if err := os.WriteFile(configPath, []byte(cfgData), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	t.Setenv("XUI_DB_TYPE", "")
+	t.Setenv("XUI_DB_DSN", "")
+	t.Setenv("XUI_DB_FOLDER", dbFolder)
+
+	var out, errOut bytes.Buffer
+	app := New(&out, &errOut)
+	if code := app.Run([]string{"--config", configPath, "doctor"}); code != 0 {
+		t.Fatalf("doctor exited %d, stderr=%q stdout=%q", code, errOut.String(), out.String())
+	}
+	if !strings.Contains(out.String(), "database: "+dbPath) {
+		t.Fatalf("doctor did not resolve XUI_DB_FOLDER database %q: %q", dbPath, out.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := app.Run([]string{"--config", configPath, "enable", "--email", "folder@example.com", "--factor", "2"}); code != 0 {
+		t.Fatalf("enable exited %d, stderr=%q stdout=%q", code, errOut.String(), out.String())
+	}
+	setCLITestCounters(t, dbPath, 1, 110, 220)
+
+	out.Reset()
+	errOut.Reset()
+	if code := app.Run([]string{"--config", configPath, "tick"}); code != 0 {
+		t.Fatalf("tick exited %d, stderr=%q stdout=%q", code, errOut.String(), out.String())
+	}
+	if !strings.Contains(out.String(), "applied: 1") {
+		t.Fatalf("expected tick apply output, got %q", out.String())
+	}
+	assertCLITestCounters(t, dbPath, 1, 120, 240)
+}
+
 func TestCLIWriteCommandRequiresWritableDatabase(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("file permission check is not meaningful as root")

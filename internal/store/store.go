@@ -439,6 +439,16 @@ func (tx *Tx) backfillMetadataIdentity(ctx context.Context) error {
 }
 
 func (s *Store) WithImmediateTx(ctx context.Context, fn func(*Tx) error) (err error) {
+	if s.driver != DriverPostgres {
+		release, err := acquireSQLiteMaintenanceLease(s.path)
+		if err != nil {
+			return err
+		}
+		if release != nil {
+			defer release()
+		}
+	}
+
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return err
@@ -449,8 +459,12 @@ func (s *Store) WithImmediateTx(ctx context.Context, fn func(*Tx) error) (err er
 		if _, err := conn.ExecContext(ctx, "BEGIN"); err != nil {
 			return wrapDatabaseError("begin write transaction", err)
 		}
+		if err := acquirePostgresMaintenanceFence(ctx, conn); err != nil {
+			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+			return err
+		}
 		if _, err := conn.ExecContext(ctx, "SELECT pg_advisory_xact_lock($1)", postgresAdvisoryLockKey); err != nil {
-			_, _ = conn.ExecContext(ctx, "ROLLBACK")
+			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
 			return wrapDatabaseError("lock write transaction", err)
 		}
 	} else {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -82,9 +83,10 @@ var panelEnvFilePaths = []string{
 
 // applyDatabaseEnv resolves an auto backend the way the panel does: only
 // XUI_DB_TYPE selects PostgreSQL, and XUI_DB_DSN then supplies the connection.
-// A DSN in the config file keeps precedence, and the process environment wins
-// over the panel environment file.
-func applyDatabaseEnv(cfg *Config) {
+// On SQLite, XUI_DB_FOLDER relocates x-ui.db when no explicit path was set.
+// Config file values keep precedence, and the process environment wins over
+// the panel environment file.
+func applyDatabaseEnv(cfg *Config, explicitDatabasePath bool) {
 	var panelValues map[string]string
 	lookup := func(key string) string {
 		if value := strings.TrimSpace(os.Getenv(key)); value != "" {
@@ -97,20 +99,26 @@ func applyDatabaseEnv(cfg *Config) {
 	}
 	backend, _ := normalizeBackend(cfg.DatabaseBackend)
 	switch backend {
-	case BackendSQLite:
-		return
 	case BackendPostgres:
 		if strings.TrimSpace(cfg.DatabaseDSN) == "" {
 			cfg.DatabaseDSN = lookup("XUI_DB_DSN")
 		}
 		return
+	case BackendSQLite:
+	default:
+		if strings.TrimSpace(cfg.DatabaseDSN) != "" {
+			return
+		}
+		if kind, _ := normalizeBackend(lookup("XUI_DB_TYPE")); kind == BackendPostgres {
+			cfg.DatabaseBackend = BackendPostgres
+			cfg.DatabaseDSN = lookup("XUI_DB_DSN")
+			return
+		}
 	}
-	if strings.TrimSpace(cfg.DatabaseDSN) != "" {
-		return
-	}
-	if kind, _ := normalizeBackend(lookup("XUI_DB_TYPE")); kind == BackendPostgres {
-		cfg.DatabaseBackend = BackendPostgres
-		cfg.DatabaseDSN = lookup("XUI_DB_DSN")
+	if !explicitDatabasePath {
+		if folder := lookup("XUI_DB_FOLDER"); folder != "" {
+			cfg.DatabasePath = filepath.Join(folder, "x-ui.db")
+		}
 	}
 }
 
@@ -149,7 +157,7 @@ func readPanelEnvValues(paths []string) map[string]string {
 				continue
 			}
 			key = strings.TrimSpace(key)
-			if key != "XUI_DB_TYPE" && key != "XUI_DB_DSN" {
+			if key != "XUI_DB_TYPE" && key != "XUI_DB_DSN" && key != "XUI_DB_FOLDER" {
 				continue
 			}
 			if _, exists := values[key]; exists {
@@ -220,7 +228,7 @@ func Load(path string) (Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			applyDatabaseEnv(&cfg)
+			applyDatabaseEnv(&cfg, false)
 			if err := cfg.Validate(); err != nil {
 				return Config{}, err
 			}
@@ -234,7 +242,8 @@ func Load(path string) (Config, error) {
 		return Config{}, fmt.Errorf("parse config: %w", err)
 	}
 
-	if strings.TrimSpace(raw.DatabasePath) != "" {
+	explicitDatabasePath := strings.TrimSpace(raw.DatabasePath) != ""
+	if explicitDatabasePath {
 		cfg.DatabasePath = strings.TrimSpace(raw.DatabasePath)
 	}
 	if value := strings.TrimSpace(raw.DatabaseBackend); value != "" {
@@ -247,7 +256,7 @@ func Load(path string) (Config, error) {
 	if strings.TrimSpace(raw.DatabaseDSN) != "" {
 		cfg.DatabaseDSN = strings.TrimSpace(raw.DatabaseDSN)
 	}
-	applyDatabaseEnv(&cfg)
+	applyDatabaseEnv(&cfg, explicitDatabasePath)
 	if strings.TrimSpace(raw.PollInterval) != "" {
 		d, err := parseDuration(strings.TrimSpace(raw.PollInterval))
 		if err != nil {

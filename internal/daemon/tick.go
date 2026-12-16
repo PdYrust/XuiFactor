@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"math/big"
 	"time"
 
@@ -387,14 +386,9 @@ func (r *Runner) tickTarget(ctx context.Context, tx *store.Tx, target store.Acti
 		return targetResult{Baselined: 1}, nil
 	}
 
-	newUp, err := safeAdd(current.Up, extraUp)
-	if err != nil {
-		return targetResult{}, err
-	}
-	newDown, err := safeAdd(current.Down, extraDown)
-	if err != nil {
-		return targetResult{}, err
-	}
+	newUp, newDown := capFactoredCounters(current.Up, current.Down, extraUp, extraDown)
+	appliedUp := newUp - current.Up
+	appliedDown := newDown - current.Down
 	if r.beforeCounterUpdate != nil {
 		if err := r.beforeCounterUpdate(ctx, tx, target, current); err != nil {
 			return targetResult{}, err
@@ -420,7 +414,7 @@ func (r *Runner) tickTarget(ctx context.Context, tx *store.Tx, target store.Acti
 	}); err != nil {
 		return targetResult{}, err
 	}
-	message := fmt.Sprintf("traffic id %d inbound %d email %s extra_up=%d extra_down=%d", target.Client.TrafficID, target.Client.InboundID, target.Client.Email, extraUp, extraDown)
+	message := fmt.Sprintf("traffic id %d inbound %d email %s extra_up=%d extra_down=%d", target.Client.TrafficID, target.Client.InboundID, target.Client.Email, appliedUp, appliedDown)
 	if err := tx.AddEvent(ctx, &target.Rule.ID, store.EventTrafficApply, message, now); err != nil {
 		return targetResult{}, err
 	}
@@ -490,12 +484,40 @@ func counterDelta(current, last int64) (int64, bool, error) {
 	return current - last, false, nil
 }
 
-func safeAdd(a, b int64) (int64, error) {
-	if b > 0 && a > math.MaxInt64-b {
-		return 0, errors.New("counter overflow")
+func capFactoredCounters(curUp, curDown, extraUp, extraDown int64) (int64, int64) {
+	if curUp < 0 || curDown < 0 || curUp >= store.TrafficMax || curDown >= store.TrafficMax {
+		return curUp, curDown
 	}
-	if b < 0 && a < math.MinInt64-b {
-		return 0, errors.New("counter overflow")
+	headroom := store.TrafficMax - curUp - curDown
+	if headroom <= 0 {
+		return curUp, curDown
 	}
-	return a + b, nil
+	if extraUp <= 0 && extraDown <= 0 {
+		return curUp, curDown
+	}
+	if extraUp <= 0 {
+		return curUp, clampAdd(curDown, extraDown, store.TrafficMax-curUp)
+	}
+	if extraDown <= 0 {
+		return clampAdd(curUp, extraUp, store.TrafficMax-curDown), curDown
+	}
+
+	totalExtra := new(big.Int).Add(big.NewInt(extraUp), big.NewInt(extraDown))
+	if totalExtra.Cmp(big.NewInt(headroom)) <= 0 {
+		return curUp + extraUp, curDown + extraDown
+	}
+	scaledUp := new(big.Int).Mul(big.NewInt(headroom), big.NewInt(extraUp))
+	addUp := new(big.Int).Quo(scaledUp, totalExtra).Int64()
+	addDown := headroom - addUp
+	return curUp + addUp, curDown + addDown
+}
+
+func clampAdd(current, delta, limit int64) int64 {
+	if delta <= 0 || current >= limit {
+		return current
+	}
+	if current > limit-delta {
+		return limit
+	}
+	return current + delta
 }

@@ -35,6 +35,24 @@ func (tx *Tx) ClientIsInboundMember(ctx context.Context, email string, inboundID
 	return true, nil
 }
 
+func (tx *Tx) ClientHasInboundMembership(ctx context.Context, email string) (bool, error) {
+	var exists int
+	err := tx.QueryRowContext(ctx, `
+		SELECT 1
+		FROM clients c
+		INNER JOIN client_inbounds ci ON ci.client_id = c.id
+		WHERE c.email = ?
+		LIMIT 1
+	`, email).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func (tx *Tx) AdoptRuleClientInbound(ctx context.Context, ruleID, trafficID, inboundID, now int64) error {
 	_, err := tx.ExecContext(ctx, `
 		UPDATE xui_factor_rule_clients
