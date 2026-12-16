@@ -30,6 +30,7 @@ type fakeXrayBackend struct {
 	addedUsers   map[string][]string
 	removedUsers map[string][]string
 	onAddInbound func(raw []byte)
+	opOrder      []string
 }
 
 func newFakeXrayBackend() *fakeXrayBackend {
@@ -114,6 +115,7 @@ func (f *fakeXrayBackend) AlterInbound(_ context.Context, req *grpcpb.AlterInbou
 		case strings.Contains(op.TypeUrl, "AddUserOperation"):
 			var add grpcpb.AddUserOperation
 			if err := add.UnmarshalWire(op.Value); err == nil && add.UserEmail != "" {
+				f.opOrder = append(f.opOrder, "add:"+add.UserEmail)
 				f.addedUsers[req.Tag] = append(f.addedUsers[req.Tag], add.UserEmail)
 				replaced := false
 				kept := make([]string, 0, len(f.inboundUsers[req.Tag])+1)
@@ -137,6 +139,7 @@ func (f *fakeXrayBackend) AlterInbound(_ context.Context, req *grpcpb.AlterInbou
 		case strings.Contains(op.TypeUrl, "RemoveUserOperation"):
 			var rem grpcpb.RemoveUserOperation
 			if err := rem.UnmarshalWire(op.Value); err == nil && rem.Email != "" {
+				f.opOrder = append(f.opOrder, "rem:"+rem.Email)
 				f.removedUsers[req.Tag] = append(f.removedUsers[req.Tag], rem.Email)
 				kept := f.inboundUsers[req.Tag][:0]
 				for _, entry := range f.inboundUsers[req.Tag] {
@@ -566,6 +569,9 @@ func TestProxyLiveReconcileUsersOnPolicyReload(t *testing.T) {
 	backend.mu.Unlock()
 
 	// 3. Hot-disable 2x -> 1x on inbound-1 -> live reconcile MUST restore plain "ali@example.com"!
+	backend.mu.Lock()
+	backend.opOrder = nil
+	backend.mu.Unlock()
 	snap4 := PolicySnapshot{Generation: 4}
 	proxy.Reload(snap4, nil)
 	if err := proxy.ReconcileBackendUsers(context.Background()); err != nil {
@@ -574,11 +580,12 @@ func TestProxyLiveReconcileUsersOnPolicyReload(t *testing.T) {
 	if got := getBackendEmails(); len(got) != 1 || got[0] != "ali@example.com" {
 		t.Fatalf("backend emails after 3x->1x = %q, want [ali@example.com]", got)
 	}
-	// Also verify that reconciled AddUser preserved the exact account credentials!
+	// Verify RemoveUser ran BEFORE AddUser so Xray's VLESS/Trojan validator
+	// deletes the old credential entry first and never wipes the re-added user!
 	backend.mu.Lock()
-	added := backend.addedUsers["inbound-1"]
-	backend.mu.Unlock()
-	if len(added) != 1 {
-		t.Fatalf("expected 1 added user, got %q", added)
+	defer backend.mu.Unlock()
+	wantOrder := []string{"rem:" + wantShim, "add:ali@example.com"}
+	if len(backend.opOrder) != 2 || backend.opOrder[0] != wantOrder[0] || backend.opOrder[1] != wantOrder[1] {
+		t.Fatalf("opOrder = %q, want %q", backend.opOrder, wantOrder)
 	}
 }

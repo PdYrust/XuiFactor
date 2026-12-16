@@ -182,8 +182,11 @@ func TestConfigRejectsOversizedOrInvalidInputs(t *testing.T) {
 	if _, err := RewriteConfig(big, PolicySnapshot{}, "127.0.0.1:10085"); err == nil {
 		t.Fatalf("expected error on oversized config")
 	}
-	if _, err := RewriteConfig([]byte(`{}`), PolicySnapshot{}, "127.0.0.1:10085"); err == nil {
-		t.Fatalf("expected error when api section is missing")
+	if _, err := RewriteConfig([]byte(`{}`), PolicySnapshot{}, "127.0.0.1:10085"); err != ErrNoAPISection {
+		t.Fatalf("expected ErrNoAPISection when api section is missing, got %v", err)
+	}
+	if _, err := RewriteConfig([]byte(`{"api":null,"inbounds":null}`), PolicySnapshot{}, "127.0.0.1:10085"); err != ErrNoAPISection {
+		t.Fatalf("expected ErrNoAPISection when api is null, got %v", err)
 	}
 }
 

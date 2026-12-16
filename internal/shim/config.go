@@ -11,6 +11,10 @@ import (
 
 const maxConfigBytes = 16 << 20 // 16 MiB
 
+// ErrNoAPISection signals that the Xray config omits or nulls the api block,
+// so the wrapper should run the real Xray binary unchanged as passthrough.
+var ErrNoAPISection = errors.New("xray config has no api section")
+
 type RewrittenConfig struct {
 	JSON           []byte
 	FrontendListen string
@@ -52,9 +56,12 @@ func RewriteConfig(raw []byte, snap PolicySnapshot, backendListen string) (Rewri
 	}
 
 	// Redirect api.listen to our private loopback backend port.
+	// If the panel wrote "api": null or omitted it (e.g. after custom template edits),
+	// return ErrNoAPISection so RunWrapper passes the original config straight through
+	// instead of failing Xray startup.
 	apiRaw, hasAPI := doc["api"]
-	if !hasAPI {
-		return RewrittenConfig{}, errors.New("xray config has no api section")
+	if !hasAPI || bytes.Equal(bytes.TrimSpace(apiRaw), []byte("null")) {
+		return RewrittenConfig{}, ErrNoAPISection
 	}
 	var apiDoc map[string]json.RawMessage
 	if err := decodeObject(apiRaw, &apiDoc); err != nil {
@@ -75,7 +82,7 @@ func RewriteConfig(raw []byte, snap PolicySnapshot, backendListen string) (Rewri
 	// dokodemo/tunnel API inbound from real Xray's config so real Xray only
 	// listens on our private loopback backend port while our shim owns 127.0.0.1:<apiPort>.
 	inboundsRaw, hasInbounds := doc["inbounds"]
-	if hasInbounds {
+	if hasInbounds && !bytes.Equal(bytes.TrimSpace(inboundsRaw), []byte("null")) {
 		updatedInbounds, tags, err := rewriteInbounds(inboundsRaw, apiTag, table)
 		if err != nil {
 			return RewrittenConfig{}, err
@@ -115,8 +122,9 @@ func rewriteAPI(apiDoc map[string]json.RawMessage, inboundsRaw json.RawMessage, 
 	_ = json.Unmarshal(apiDoc["tag"], &apiTag)
 
 	var inbounds []json.RawMessage
-	if len(inboundsRaw) > 0 {
-		if err := json.Unmarshal(inboundsRaw, &inbounds); err != nil {
+	trimmedInbounds := bytes.TrimSpace(inboundsRaw)
+	if len(trimmedInbounds) > 0 && !bytes.Equal(trimmedInbounds, []byte("null")) {
+		if err := json.Unmarshal(trimmedInbounds, &inbounds); err != nil {
 			return "", "", fmt.Errorf("parse inbounds for api port: %w", err)
 		}
 	}

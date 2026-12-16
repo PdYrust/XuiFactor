@@ -89,6 +89,13 @@ func TestInstallEnableDisableLifecycleAndSafety(t *testing.T) {
 		t.Fatalf("enabled status = %+v", st)
 	}
 
+	// Real 3x-ui writes config.json inside XUI_BIN_FOLDER; Disable must remove it cleanly,
+	// while still refusing unexpected non-symlink user files.
+	panelCfg := filepath.Join(mgr.cfg.ShimBinDir, "config.json")
+	if err := os.WriteFile(panelCfg, []byte(`{"api":{"tag":"api"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	// Disable removes drop-in and shim-bin cleanly without touching realBinDir!
 	disRes, err := mgr.Disable()
 	if err != nil {
@@ -107,6 +114,18 @@ func TestInstallEnableDisableLifecycleAndSafety(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(realBinDir, "geoip.dat")); err != nil {
 		t.Fatalf("real geoip.dat was touched: %v", err)
 	}
+
+	// Security hardening: Disable refuses to delete an unexpected non-symlink user file!
+	if err := os.MkdirAll(mgr.cfg.ShimBinDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mgr.cfg.ShimBinDir, "custom-user-file.txt"), []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Disable(); err == nil {
+		t.Fatalf("expected Disable to refuse deleting unexpected non-symlink file")
+	}
+	_ = os.RemoveAll(mgr.cfg.ShimBinDir)
 
 	// Security hardening: Disable refuses to delete a foreign drop-in without our ownership marker!
 	if err := os.MkdirAll(filepath.Dir(mgr.cfg.SystemdDropIn), 0o755); err != nil {

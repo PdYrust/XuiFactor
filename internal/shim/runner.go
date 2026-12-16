@@ -176,6 +176,9 @@ func RunWrapper(ctx context.Context, cfg WrapperConfig) error {
 
 	rewritten, err := RewriteConfig(rawConfig, snap, backendListen)
 	if err != nil {
+		if errors.Is(err, ErrNoAPISection) {
+			return runPassthrough(ctx, cfg)
+		}
 		return fmt.Errorf("rewrite xray config: %w", err)
 	}
 

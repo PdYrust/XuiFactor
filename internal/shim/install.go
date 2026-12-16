@@ -215,12 +215,14 @@ func (in *Installer) Disable() (InstallResult, error) {
 			if err != nil {
 				continue
 			}
-			// Only remove symlinks we manage; refuse to recursively wipe unexpected user files.
-			if info.Mode()&os.ModeSymlink == 0 {
+			// 3x-ui writes its own config.json and temp files inside XUI_BIN_FOLDER;
+			// remove those known panel-generated files alongside our symlinks, while
+			// still refusing to wipe any unexpected user files placed in shimDir.
+			if info.Mode()&os.ModeSymlink == 0 && !isPanelGeneratedBinFile(entry.Name()) {
 				return InstallResult{}, fmt.Errorf("refusing to delete non-symlink file %q inside shim dir", p)
 			}
 			if err := os.Remove(p); err != nil {
-				return InstallResult{}, fmt.Errorf("remove shim symlink %q: %w", p, err)
+				return InstallResult{}, fmt.Errorf("remove shim entry %q: %w", p, err)
 			}
 		}
 		if err := os.Remove(shimDir); err != nil {
@@ -263,6 +265,10 @@ func xrayBinaryName() string {
 		arch = "arm32"
 	}
 	return fmt.Sprintf("xray-%s-%s", runtime.GOOS, arch)
+}
+
+func isPanelGeneratedBinFile(name string) bool {
+	return name == "config.json" || strings.HasPrefix(name, ".config-") && strings.HasSuffix(name, ".tmp")
 }
 
 func validateSafeManagedPath(path, requiredBase string) error {

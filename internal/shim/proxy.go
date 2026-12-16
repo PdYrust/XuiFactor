@@ -196,9 +196,10 @@ func (p *Proxy) clients(ctx context.Context) (grpcpb.StatsServiceClient, grpcpb.
 }
 
 // ReconcileBackendUsers live-relabels existing users inside the running Xray
-// instance via ListInbounds + GetInboundUsers + AddUser + RemoveUser whenever
+// instance via ListInbounds + GetInboundUsers + RemoveUser + AddUser whenever
 // the policy snapshot changes, so enabling/changing/disabling an inbound factor
-// takes effect immediately without restarting Xray or dropping connections.
+// takes effect immediately without restarting Xray. RemoveUser MUST run before
+// AddUser because Xray's VLESS/Trojan/VMess validators delete by credential.
 func (p *Proxy) ReconcileBackendUsers(ctx context.Context) error {
 	_, handlerBE, _, err := p.clients(ctx)
 	if err != nil {
@@ -243,16 +244,20 @@ func (p *Proxy) ReconcileBackendUsers(ctx context.Context) error {
 			if wantEmail == u.Email {
 				continue
 			}
+			// Remove the old email BEFORE adding the new email!
+			// Xray's VLESS/Trojan/VMess validators index users by credential (UUID/key)
+			// and Del(oldEmail) deletes by credential — running Del AFTER Add would
+			// delete the newly added user's credential from the validator map!
+			if remAny, err := grpcpb.EncodeRemoveUserAny(u.Email); err != nil {
+				continue
+			} else if _, err := handlerBE.AlterInbound(ctx, &grpcpb.AlterInboundRequest{Tag: tag, Operation: remAny}); err != nil {
+				continue
+			}
 			addAny, err := grpcpb.EncodeAddUserWithAccountAny(wantEmail, u.Level, u.AccountType, u.AccountValue)
 			if err != nil {
 				continue
 			}
-			if _, err := handlerBE.AlterInbound(ctx, &grpcpb.AlterInboundRequest{Tag: tag, Operation: addAny}); err != nil {
-				continue
-			}
-			if remAny, err := grpcpb.EncodeRemoveUserAny(u.Email); err == nil {
-				_, _ = handlerBE.AlterInbound(ctx, &grpcpb.AlterInboundRequest{Tag: tag, Operation: remAny})
-			}
+			_, _ = handlerBE.AlterInbound(ctx, &grpcpb.AlterInboundRequest{Tag: tag, Operation: addAny})
 		}
 	}
 	return nil
