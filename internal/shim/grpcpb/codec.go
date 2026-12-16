@@ -5,63 +5,95 @@ import (
 	"fmt"
 
 	"google.golang.org/grpc/encoding"
+	"google.golang.org/grpc/mem"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 )
 
-const CodecName = "xuishim-proto"
+const CodecName = "proto"
 
-func init() {
-	encoding.RegisterCodec(protoCodec{})
+// RawBytes carries raw protobuf wire bytes directly through grpc-go without
+// requiring generated message descriptors.
+type RawBytes struct {
+	Data []byte
 }
+
+func (r *RawBytes) ProtoMessage()  {}
+func (r *RawBytes) Reset()         { r.Data = nil }
+func (r *RawBytes) String() string { return fmt.Sprintf("RawBytes(%d bytes)", len(r.Data)) }
+
+// rawProtoCodecV2 overrides grpc-go's default "proto" codec so both RawBytes
+// and standard proto.Message values marshal/unmarshal cleanly over real gRPC
+// "application/grpc" (content-subtype "proto") connections with 3x-ui and Xray.
+type rawProtoCodecV2 struct{}
+
+func (rawProtoCodecV2) Name() string { return CodecName }
 
 type protoMessage interface {
 	MarshalWire() ([]byte, error)
 	UnmarshalWire([]byte) error
 }
 
-// protoCodec encodes our wire structs directly with protowire while passing
-// standard protobuf messages (and pass-through raw messages) untouched.
-type protoCodec struct{}
-
-func (protoCodec) Name() string { return CodecName }
-
-func (protoCodec) Marshal(v any) ([]byte, error) {
-	if m, ok := v.(protoMessage); ok {
+func (rawProtoCodecV2) Marshal(v any) ([]byte, error) {
+	switch m := v.(type) {
+	case protoMessage:
 		return m.MarshalWire()
+	case *RawBytes:
+		if m == nil {
+			return nil, nil
+		}
+		return m.Data, nil
+	case proto.Message:
+		return proto.Marshal(m)
+	default:
+		return nil, fmt.Errorf("grpcpb: unsupported marshal type %T", v)
 	}
-	if raw, ok := v.(*RawMessage); ok {
-		return raw.Data, nil
-	}
-	if pm, ok := v.(proto.Message); ok {
-		return proto.Marshal(pm)
-	}
-	return nil, fmt.Errorf("grpcpb: unsupported marshal type %T", v)
 }
 
-func (protoCodec) Unmarshal(data []byte, v any) error {
-	if m, ok := v.(protoMessage); ok {
+func (rawProtoCodecV2) Unmarshal(data []byte, v any) error {
+	switch m := v.(type) {
+	case protoMessage:
 		return m.UnmarshalWire(data)
-	}
-	if raw, ok := v.(*RawMessage); ok {
-		raw.Data = append([]byte(nil), data...)
+	case *RawBytes:
+		m.Data = append([]byte(nil), data...)
 		return nil
+	case proto.Message:
+		return proto.Unmarshal(data, m)
+	default:
+		return fmt.Errorf("grpcpb: unsupported unmarshal type %T", v)
 	}
-	if pm, ok := v.(proto.Message); ok {
-		return proto.Unmarshal(data, pm)
-	}
-	return fmt.Errorf("grpcpb: unsupported unmarshal type %T", v)
 }
 
-// RawMessage carries opaque protobuf wire bytes unchanged for pass-through RPCs.
-type RawMessage struct {
-	Data []byte
+// codecV2Adapter wraps rawProtoCodecV2 for encoding.CodecV2 and encoding.Codec.
+type codecV2Adapter struct{ rawProtoCodecV2 }
+
+func (codecV2Adapter) Marshal(v any) (mem.BufferSlice, error) {
+	b, err := rawProtoCodecV2{}.Marshal(v)
+	if err != nil || len(b) == 0 {
+		return nil, err
+	}
+	return mem.BufferSlice{mem.SliceBuffer(b)}, nil
 }
 
-func (r *RawMessage) ProtoMessage()  {}
-func (r *RawMessage) Reset()         { r.Data = nil }
-func (r *RawMessage) String() string { return fmt.Sprintf("RawMessage(%d bytes)", len(r.Data)) }
+func (codecV2Adapter) Unmarshal(data mem.BufferSlice, v any) error {
+	buf := data.MaterializeToBuffer(mem.DefaultBufferPool())
+	defer buf.Free()
+	return rawProtoCodecV2{}.Unmarshal(buf.ReadOnlyData(), v)
+}
+
+// codecV1Adapter exposes rawProtoCodecV2 through encoding.Codec for ForceServerCodec.
+type codecV1Adapter struct{ rawProtoCodecV2 }
+
+func init() {
+	encoding.RegisterCodecV2(codecV2Adapter{})
+	encoding.RegisterCodec(codecV1Adapter{})
+}
+
+// ServerCodec returns the v1 Codec adapter for grpc.ForceServerCodec.
+func ServerCodec() encoding.Codec {
+	return codecV1Adapter{}
+}
 
 func appendStringField(dst []byte, num protowire.Number, s string) []byte {
 	if s == "" {
@@ -93,18 +125,6 @@ func appendInt64Field(dst []byte, num protowire.Number, v int64) []byte {
 	}
 	dst = protowire.AppendTag(dst, num, protowire.VarintType)
 	return protowire.AppendVarint(dst, uint64(v))
-}
-
-func appendMessageField(dst []byte, num protowire.Number, m protoMessage) ([]byte, error) {
-	if m == nil {
-		return dst, nil
-	}
-	b, err := m.MarshalWire()
-	if err != nil || len(b) == 0 {
-		return dst, err
-	}
-	dst = protowire.AppendTag(dst, num, protowire.BytesType)
-	return protowire.AppendBytes(dst, b), nil
 }
 
 func skipUnknownField(data []byte, num protowire.Number, typ protowire.Type) ([]byte, error) {
@@ -414,7 +434,6 @@ func RewriteAddUserOpEmail(data []byte, rewrite func(string) string) ([]byte, bo
 			out = protowire.AppendBytes(out, userBytes)
 			continue
 		}
-		var err error
 		next, err := skipUnknownField(data, num, typ)
 		if err != nil {
 			return nil, false, err
@@ -454,7 +473,6 @@ func RewriteRemoveUserOpEmail(data []byte, rewrite func(string) string) ([]byte,
 			out = protowire.AppendString(out, email)
 			continue
 		}
-		var err error
 		next, err := skipUnknownField(data, num, typ)
 		if err != nil {
 			return nil, false, err
@@ -498,7 +516,6 @@ func RewriteGetInboundUserResp(data []byte, unrewrite func(string) string) ([]by
 			out = protowire.AppendBytes(out, userBytes)
 			continue
 		}
-		var err error
 		next, err := skipUnknownField(data, num, typ)
 		if err != nil {
 			return nil, err
@@ -510,4 +527,8 @@ func RewriteGetInboundUserResp(data []byte, unrewrite func(string) string) ([]by
 	return out, nil
 }
 
-// Keep helper imported cleanly.
+// EncodeVarintField is exported for building test wire payloads.
+func EncodeVarintField(dst []byte, num protowire.Number, v uint64) []byte {
+	dst = protowire.AppendTag(dst, num, protowire.VarintType)
+	return protowire.AppendVarint(dst, v)
+}

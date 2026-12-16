@@ -102,8 +102,8 @@ func TestRewriteConfigSeparatesMultiInboundEmailsAndPreservesUnknownFields(t *te
 	if err := json.Unmarshal(doc["api"], &apiObj); err != nil {
 		t.Fatalf("unmarshal api: %v", err)
 	}
-	if apiObj.Listen != "/run/xui-factor/xray-api.sock" {
-		t.Fatalf("api.listen = %q, want backend unix socket", apiObj.Listen)
+	if apiObj.Listen != "/run/xui-factor/xray-api.sock,0600" {
+		t.Fatalf("api.listen = %q, want backend unix socket with 0600 perm", apiObj.Listen)
 	}
 	if rewritten.FrontendListen != "127.0.0.1:62789" {
 		t.Fatalf("FrontendListen = %q, want 127.0.0.1:62789", rewritten.FrontendListen)

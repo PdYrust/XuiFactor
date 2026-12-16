@@ -154,12 +154,14 @@ func RunWrapper(ctx context.Context, cfg WrapperConfig) error {
 	if err := os.MkdirAll(runtimeDir, 0o755); err != nil {
 		return fmt.Errorf("create shim runtime dir: %w", err)
 	}
+	_ = os.Chmod(runtimeDir, 0o755)
 
 	backendSock := cfg.BackendSock
 	if backendSock == "" {
 		backendSock = filepath.Join(runtimeDir, fmt.Sprintf("xray-api-%d.sock", os.Getpid()))
 	}
 	_ = os.Remove(backendSock)
+	_ = os.Remove(backendSock + ".lock")
 
 	var pStore *PolicyStore
 	snap := cfg.Snapshot
@@ -187,6 +189,7 @@ func RunWrapper(ctx context.Context, cfg WrapperConfig) error {
 	defer func() {
 		_ = os.Remove(tmpPath)
 		_ = os.Remove(backendSock)
+		_ = os.Remove(backendSock + ".lock")
 	}()
 	if err := tmpFile.Chmod(0o600); err != nil {
 		_ = tmpFile.Close()

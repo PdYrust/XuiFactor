@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"testing"
 
+	"google.golang.org/protobuf/encoding/protowire"
+
 	"github.com/PdYrust/XuiFactor/internal/shim/grpcpb"
 )
 
@@ -57,28 +59,42 @@ func TestWireRewriteHelpersPreserveCredentialsAndUnrelatedFields(t *testing.T) {
 		t.Fatalf("RemoveUserOperation.Email = %q, want %q", parsedRem.Email, want)
 	}
 
-	// AddInboundRequest (field 1: InboundHandlerConfig -> field 1: tag, field 5: TypedMessage -> field 2: server config -> field 1: client)
-	serverCfg := grpcpb.AppendBytesFieldWire(nil, 1, userWire)
-	typedMsg := grpcpb.AppendBytesFieldWire(nil, 2, serverCfg)
-	handlerCfg := grpcpb.AppendBytesFieldWire(nil, 1, []byte("in-1"))
-	handlerCfg = grpcpb.AppendBytesFieldWire(handlerCfg, 5, typedMsg)
-	addInbReq := grpcpb.AppendBytesFieldWire(nil, 1, handlerCfg)
+	// AddInboundRequest per Xray-core/app/proxyman/config.proto:
+	// field 1: InboundHandlerConfig -> field 1: tag, field 3: proxy_settings (TypedMessage)
+	// -> field 1: type, field 2: server config -> field 1 (or 3 for shadowsocks_2022): repeated User.
+	for _, tc := range []struct {
+		name      string
+		typeName  string
+		usersSlot uint64
+	}{
+		{"vless", "xray.proxy.vless.inbound.Config", 1},
+		{"shadowsocks_2022", "xray.proxy.shadowsocks_2022.MultiUserServerConfig", 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			serverCfg := grpcpb.AppendBytesFieldWire(nil, protowire.Number(tc.usersSlot), userWire)
+			typedMsg := grpcpb.AppendBytesFieldWire(nil, 1, []byte(tc.typeName))
+			typedMsg = grpcpb.AppendBytesFieldWire(typedMsg, 2, serverCfg)
+			handlerCfg := grpcpb.AppendBytesFieldWire(nil, 1, []byte("in-1"))
+			handlerCfg = grpcpb.AppendBytesFieldWire(handlerCfg, 3, typedMsg)
+			addInbReq := grpcpb.AppendBytesFieldWire(nil, 1, handlerCfg)
 
-	addInbRewritten, err := grpcpb.RewriteAddInboundReqEmail(addInbReq, "", func(tag, email string) string {
-		return EncodeShimEmail(tag, email)
-	})
-	if err != nil {
-		t.Fatalf("RewriteAddInboundReqEmail: %v", err)
-	}
-	if !bytes.Contains(addInbRewritten, []byte(EncodeShimEmail("in-1", "ali@example.com"))) {
-		t.Fatalf("AddInboundRequest did not rewrite client email")
-	}
-	if !bytes.Contains(addInbRewritten, credPayload) {
-		t.Fatalf("AddInboundRequest corrupted credential payload")
+			addInbRewritten, err := grpcpb.RewriteAddInboundReqEmail(addInbReq, "", func(tag, email string) string {
+				return EncodeShimEmail(tag, email)
+			})
+			if err != nil {
+				t.Fatalf("RewriteAddInboundReqEmail: %v", err)
+			}
+			if !bytes.Contains(addInbRewritten, []byte(EncodeShimEmail("in-1", "ali@example.com"))) {
+				t.Fatalf("%s AddInboundRequest did not rewrite client email", tc.name)
+			}
+			if !bytes.Contains(addInbRewritten, credPayload) {
+				t.Fatalf("%s AddInboundRequest corrupted credential payload", tc.name)
+			}
+		})
 	}
 }
 
-func TestProxyAddInboundHotApplyRewritesEmails(t *testing.T) {
+func TestProxyAddInboundAndLiveAddRemoveUser(t *testing.T) {
 	dir := t.TempDir()
 	backend := newFakeXrayBackend()
 	backendSock := startFakeBackend(t, dir, backend)
@@ -113,17 +129,42 @@ func TestProxyAddInboundHotApplyRewritesEmails(t *testing.T) {
 
 	userWire := grpcpb.AppendBytesFieldWire(nil, 2, []byte("ali@example.com"))
 	serverCfg := grpcpb.AppendBytesFieldWire(nil, 1, userWire)
-	typedMsg := grpcpb.AppendBytesFieldWire(nil, 2, serverCfg)
+	typedMsg := grpcpb.AppendBytesFieldWire(nil, 1, []byte("xray.proxy.vless.inbound.Config"))
+	typedMsg = grpcpb.AppendBytesFieldWire(typedMsg, 2, serverCfg)
 	handlerCfg := grpcpb.AppendBytesFieldWire(nil, 1, []byte("in-1"))
-	handlerCfg = grpcpb.AppendBytesFieldWire(handlerCfg, 5, typedMsg)
+	handlerCfg = grpcpb.AppendBytesFieldWire(handlerCfg, 3, typedMsg)
 	addInbReq := grpcpb.AppendBytesFieldWire(nil, 1, handlerCfg)
 
 	hc := grpcpb.NewHandlerServiceClient(conn)
-	if _, err := hc.Passthrough(t.Context(), "AddInbound", &grpcpb.RawMessage{Data: addInbReq}); err != nil {
+	if _, err := hc.Passthrough(t.Context(), "AddInbound", &grpcpb.RawBytes{Data: addInbReq}); err != nil {
 		t.Fatalf("AddInbound: %v", err)
 	}
 	if !bytes.Contains(capturedAdd, []byte(EncodeShimEmail("in-1", "ali@example.com"))) {
 		t.Fatalf("backend AddInbound did not receive shim email; raw=%x", capturedAdd)
+	}
+
+	// Live RemoveUser after factor was turned OFF (policy gen 2) must STILL remove
+	// the shim-registered email in Xray so no orphaned active user stays connected!
+	proxy.Reload(PolicySnapshot{Generation: 2}, nil)
+	remAny, err := grpcpb.EncodeRemoveUserAny("ali@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hc.AlterInbound(t.Context(), &grpcpb.AlterInboundRequest{Tag: "in-1", Operation: remAny}); err != nil {
+		t.Fatalf("AlterInbound RemoveUser: %v", err)
+	}
+	backend.mu.Lock()
+	removed := append([]string(nil), backend.removedUsers["in-1"]...)
+	backend.mu.Unlock()
+	wantShim := EncodeShimEmail("in-1", "ali@example.com")
+	foundShim := false
+	for _, e := range removed {
+		if e == wantShim {
+			foundShim = true
+		}
+	}
+	if !foundShim {
+		t.Fatalf("RemoveUser did not remove shim email %q; removed=%q", wantShim, removed)
 	}
 }
 

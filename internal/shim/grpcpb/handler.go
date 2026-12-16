@@ -165,18 +165,18 @@ func (r *GetInboundUsersCountResponse) UnmarshalWire(data []byte) error {
 }
 
 type HandlerServiceServer interface {
-	AddInbound(context.Context, *RawMessage) (*RawMessage, error)
+	AddInbound(context.Context, *RawBytes) (*RawBytes, error)
 	AlterInbound(context.Context, *AlterInboundRequest) (*AlterInboundResponse, error)
 	GetInboundUsers(context.Context, *GetInboundUserRequest) (*GetInboundUserResponse, error)
 	GetInboundUsersCount(context.Context, *GetInboundUserRequest) (*GetInboundUsersCountResponse, error)
-	Passthrough(method string, ctx context.Context, raw *RawMessage) (*RawMessage, error)
+	Passthrough(method string, ctx context.Context, raw *RawBytes) (*RawBytes, error)
 }
 
 type HandlerServiceClient interface {
 	AlterInbound(ctx context.Context, in *AlterInboundRequest, opts ...grpc.CallOption) (*AlterInboundResponse, error)
 	GetInboundUsers(ctx context.Context, in *GetInboundUserRequest, opts ...grpc.CallOption) (*GetInboundUserResponse, error)
 	GetInboundUsersCount(ctx context.Context, in *GetInboundUserRequest, opts ...grpc.CallOption) (*GetInboundUsersCountResponse, error)
-	Passthrough(ctx context.Context, method string, in *RawMessage, opts ...grpc.CallOption) (*RawMessage, error)
+	Passthrough(ctx context.Context, method string, in *RawBytes, opts ...grpc.CallOption) (*RawBytes, error)
 }
 
 type handlerClient struct{ cc grpc.ClientConnInterface }
@@ -203,18 +203,17 @@ func (c *handlerClient) GetInboundUsersCount(ctx context.Context, in *GetInbound
 	return out, err
 }
 
-func (c *handlerClient) Passthrough(ctx context.Context, method string, in *RawMessage, opts ...grpc.CallOption) (*RawMessage, error) {
-	out := new(RawMessage)
+func (c *handlerClient) Passthrough(ctx context.Context, method string, in *RawBytes, opts ...grpc.CallOption) (*RawBytes, error) {
+	out := new(RawBytes)
 	err := c.cc.Invoke(ctx, "/xray.app.proxyman.command.HandlerService/"+method, in, out, opts...)
 	return out, err
 }
 
 type UnimplementedHandlerServiceServer struct{}
 
-func (UnimplementedHandlerServiceServer) AddInbound(context.Context, *RawMessage) (*RawMessage, error) {
+func (UnimplementedHandlerServiceServer) AddInbound(context.Context, *RawBytes) (*RawBytes, error) {
 	return nil, status.Error(codes.Unimplemented, "AddInbound not implemented")
 }
-
 func (UnimplementedHandlerServiceServer) AlterInbound(context.Context, *AlterInboundRequest) (*AlterInboundResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "AlterInbound not implemented")
 }
@@ -224,7 +223,7 @@ func (UnimplementedHandlerServiceServer) GetInboundUsers(context.Context, *GetIn
 func (UnimplementedHandlerServiceServer) GetInboundUsersCount(context.Context, *GetInboundUserRequest) (*GetInboundUsersCountResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "GetInboundUsersCount not implemented")
 }
-func (UnimplementedHandlerServiceServer) Passthrough(string, context.Context, *RawMessage) (*RawMessage, error) {
+func (UnimplementedHandlerServiceServer) Passthrough(string, context.Context, *RawBytes) (*RawBytes, error) {
 	return nil, status.Error(codes.Unimplemented, "passthrough not implemented")
 }
 
@@ -248,13 +247,13 @@ func RegisterHandlerServiceServer(s grpc.ServiceRegistrar, srv HandlerServiceSer
 		ServiceName: HandlerServiceName,
 		HandlerType: (*HandlerServiceServer)(nil),
 		Methods: []grpc.MethodDesc{
-			{MethodName: "AddInbound", Handler: unary("AddInbound", func(ctx context.Context, r any) (any, error) { return srv.AddInbound(ctx, r.(*RawMessage)) })},
+			{MethodName: "AddInbound", Handler: unary("AddInbound", func(ctx context.Context, r any) (any, error) { return srv.AddInbound(ctx, r.(*RawBytes)) })},
 			{MethodName: "RemoveInbound", Handler: unary("RemoveInbound", func(ctx context.Context, r any) (any, error) {
-				return srv.Passthrough("RemoveInbound", ctx, r.(*RawMessage))
+				return srv.Passthrough("RemoveInbound", ctx, r.(*RawBytes))
 			})},
 			{MethodName: "AlterInbound", Handler: unary("AlterInbound", func(ctx context.Context, r any) (any, error) { return srv.AlterInbound(ctx, r.(*AlterInboundRequest)) })},
 			{MethodName: "ListInbounds", Handler: unary("ListInbounds", func(ctx context.Context, r any) (any, error) {
-				return srv.Passthrough("ListInbounds", ctx, r.(*RawMessage))
+				return srv.Passthrough("ListInbounds", ctx, r.(*RawBytes))
 			})},
 			{MethodName: "GetInboundUsers", Handler: unary("GetInboundUsers", func(ctx context.Context, r any) (any, error) {
 				return srv.GetInboundUsers(ctx, r.(*GetInboundUserRequest))
@@ -263,16 +262,16 @@ func RegisterHandlerServiceServer(s grpc.ServiceRegistrar, srv HandlerServiceSer
 				return srv.GetInboundUsersCount(ctx, r.(*GetInboundUserRequest))
 			})},
 			{MethodName: "AddOutbound", Handler: unary("AddOutbound", func(ctx context.Context, r any) (any, error) {
-				return srv.Passthrough("AddOutbound", ctx, r.(*RawMessage))
+				return srv.Passthrough("AddOutbound", ctx, r.(*RawBytes))
 			})},
 			{MethodName: "RemoveOutbound", Handler: unary("RemoveOutbound", func(ctx context.Context, r any) (any, error) {
-				return srv.Passthrough("RemoveOutbound", ctx, r.(*RawMessage))
+				return srv.Passthrough("RemoveOutbound", ctx, r.(*RawBytes))
 			})},
 			{MethodName: "AlterOutbound", Handler: unary("AlterOutbound", func(ctx context.Context, r any) (any, error) {
-				return srv.Passthrough("AlterOutbound", ctx, r.(*RawMessage))
+				return srv.Passthrough("AlterOutbound", ctx, r.(*RawBytes))
 			})},
 			{MethodName: "ListOutbounds", Handler: unary("ListOutbounds", func(ctx context.Context, r any) (any, error) {
-				return srv.Passthrough("ListOutbounds", ctx, r.(*RawMessage))
+				return srv.Passthrough("ListOutbounds", ctx, r.(*RawBytes))
 			})},
 		},
 		Metadata: "xray/app/proxyman/command/command.proto",
@@ -302,16 +301,16 @@ func (m *methodReq) UnmarshalWire(data []byte) error {
 		m.msg = &r
 	default:
 		if m.msg == nil {
-			m.msg = &RawMessage{}
+			m.msg = &RawBytes{}
 		}
-		raw := m.msg.(*RawMessage)
+		raw := m.msg.(*RawBytes)
 		raw.Data = append([]byte(nil), data...)
 	}
 	return nil
 }
 
 // RewriteAddInboundReqEmail rewrites client emails inside an AddInboundRequest
-// (field 1: InboundHandlerConfig -> field 5: proxy_settings -> field 2: value -> field 1: clients).
+// (field 1: InboundHandlerConfig -> field 3: proxy_settings -> field 2: value -> field 1 or 3: users).
 func RewriteAddInboundReqEmail(data []byte, inboundTag string, rewrite func(tag, email string) string) ([]byte, error) {
 	tag := inboundTag
 	if tag == "" {
@@ -406,7 +405,8 @@ func rewriteHandlerConfigClients(data []byte, tag string, rewrite func(tag, emai
 		}
 		rawTag := data[:n]
 		data = data[n:]
-		if num == 5 && typ == protowire.BytesType {
+		// InboundHandlerConfig field 3 is proxy_settings (TypedMessage) per xray/app/proxyman/config.proto.
+		if num == 3 && typ == protowire.BytesType {
 			tmBytes, m := protowire.ConsumeBytes(data)
 			if m < 0 {
 				return nil, protowire.ParseError(m)
@@ -433,6 +433,30 @@ func rewriteHandlerConfigClients(data []byte, tag string, rewrite func(tag, emai
 
 func rewriteTypedMessageClients(data []byte, tag string, rewrite func(tag, email string) string) ([]byte, error) {
 	var out []byte
+	var typeName string
+	scan := data
+	for len(scan) > 0 {
+		num, typ, n := protowire.ConsumeTag(scan)
+		if n < 0 {
+			break
+		}
+		scan = scan[n:]
+		if num == 1 && typ == protowire.BytesType {
+			s, m := protowire.ConsumeString(scan)
+			if m < 0 {
+				break
+			}
+			typeName = s
+			break
+		}
+		next, err := skipUnknownField(scan, num, typ)
+		if err != nil {
+			break
+		}
+		scan = next
+	}
+	usersField := serverConfigUsersFieldNumber(typeName)
+
 	for len(data) > 0 {
 		num, typ, n := protowire.ConsumeTag(data)
 		if n < 0 {
@@ -446,7 +470,7 @@ func rewriteTypedMessageClients(data []byte, tag string, rewrite func(tag, email
 				return nil, protowire.ParseError(m)
 			}
 			data = data[m:]
-			updatedVal, err := rewriteServerConfigClients(valBytes, tag, rewrite)
+			updatedVal, err := rewriteServerConfigClients(valBytes, tag, usersField, rewrite)
 			if err != nil {
 				return nil, err
 			}
@@ -465,7 +489,14 @@ func rewriteTypedMessageClients(data []byte, tag string, rewrite func(tag, email
 	return out, nil
 }
 
-func rewriteServerConfigClients(data []byte, tag string, rewrite func(tag, email string) string) ([]byte, error) {
+func serverConfigUsersFieldNumber(typeName string) protowire.Number {
+	if typeName == "xray.proxy.shadowsocks_2022.MultiUserServerConfig" {
+		return 3
+	}
+	return 1
+}
+
+func rewriteServerConfigClients(data []byte, tag string, usersField protowire.Number, rewrite func(tag, email string) string) ([]byte, error) {
 	var out []byte
 	for len(data) > 0 {
 		num, typ, n := protowire.ConsumeTag(data)
@@ -474,7 +505,7 @@ func rewriteServerConfigClients(data []byte, tag string, rewrite func(tag, email
 		}
 		rawTag := data[:n]
 		data = data[n:]
-		if num == 1 && typ == protowire.BytesType {
+		if num == usersField && typ == protowire.BytesType {
 			clientBytes, m := protowire.ConsumeBytes(data)
 			if m < 0 {
 				return nil, protowire.ParseError(m)
@@ -506,5 +537,3 @@ func rewriteServerConfigClients(data []byte, tag string, rewrite func(tag, email
 	}
 	return out, nil
 }
-
-// Keep errors imported cleanly.

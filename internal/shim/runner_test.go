@@ -120,8 +120,8 @@ exit 2
 	if err := json.Unmarshal(captured, &doc); err != nil {
 		t.Fatalf("captured config invalid json: %v\n%s", err, string(captured))
 	}
-	if doc.API.Listen != sockPath {
-		t.Fatalf("rewritten api.listen = %q, want %q", doc.API.Listen, sockPath)
+	if doc.API.Listen != sockPath+",0600" {
+		t.Fatalf("rewritten api.listen = %q, want %q", doc.API.Listen, sockPath+",0600")
 	}
 	wantEmail := EncodeShimEmail("inbound-1", "ali@example.com")
 	if len(doc.Inbounds) != 1 || len(doc.Inbounds[0].Settings.Clients) != 1 || doc.Inbounds[0].Settings.Clients[0].Email != wantEmail {
@@ -215,7 +215,6 @@ func TestRunnerHotReloadsPolicyFileWithoutRestartingChild(t *testing.T) {
 	defer cancel()
 	conn, err := grpc.NewClient(frontAddr,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithDefaultCallOptions(grpc.CallContentSubtype(grpcpb.CodecName)),
 	)
 	if err != nil {
 		t.Fatal(err)

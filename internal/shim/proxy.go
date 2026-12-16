@@ -13,7 +13,6 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/encoding"
 	"google.golang.org/grpc/status"
 
 	"github.com/PdYrust/XuiFactor/internal/shim/grpcpb"
@@ -58,6 +57,63 @@ type Proxy struct {
 	closeErr  error
 }
 
+const maxGRPCMessageBytes = 64 << 20 // matches 3x-ui's maxStatsReplyBytes
+
+func newFrontendServer(p *Proxy) *grpc.Server {
+	srv := grpc.NewServer(
+		grpc.ForceServerCodec(grpcpb.ServerCodec()),
+		grpc.MaxRecvMsgSize(maxGRPCMessageBytes),
+		grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
+			return grpcpb.ProxyUnknownStream(stream, p.backendCC)
+		}),
+	)
+	sp := &statsProxy{p: p}
+	hp := &handlerProxy{p: p}
+	rp := &routerProxy{p: p}
+	grpcpb.RegisterStatsServiceServer(srv, sp)
+	grpcpb.RegisterHandlerServiceServer(srv, hp)
+	grpcpb.RegisterRoutingServiceServer(srv, rp)
+	// Compatibility aliases matching xray-core's commander (v2ray.core.*).
+	registerV2Aliases(srv, sp, hp, rp)
+	return srv
+}
+
+func registerV2Aliases(srv *grpc.Server, sp *statsProxy, hp *handlerProxy, rp *routerProxy) {
+	rawUnary := func(fullMethod string) grpc.MethodHandler {
+		return func(_ any, ctx context.Context, dec func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
+			in := new(grpcpb.RawBytes)
+			if err := dec(in); err != nil {
+				return nil, err
+			}
+			out := new(grpcpb.RawBytes)
+			if err := rp.p.backendCC.Invoke(ctx, fullMethod, in, out); err != nil {
+				return nil, err
+			}
+			return out, nil
+		}
+	}
+	_ = sp
+	_ = hp
+	_ = rp
+	srv.RegisterService(&grpc.ServiceDesc{
+		ServiceName: "v2ray.core.app.router.command.RoutingService",
+		HandlerType: (*grpcpb.RoutingServiceServer)(nil),
+		Methods: []grpc.MethodDesc{
+			{MethodName: "TestRoute", Handler: rawUnary("/xray.app.router.command.RoutingService/TestRoute")},
+			{MethodName: "GetBalancerInfo", Handler: rawUnary("/xray.app.router.command.RoutingService/GetBalancerInfo")},
+			{MethodName: "OverrideBalancerTarget", Handler: rawUnary("/xray.app.router.command.RoutingService/OverrideBalancerTarget")},
+			{MethodName: "AddRule", Handler: rawUnary("/xray.app.router.command.RoutingService/AddRule")},
+			{MethodName: "RemoveRule", Handler: rawUnary("/xray.app.router.command.RoutingService/RemoveRule")},
+			{MethodName: "ListRule", Handler: rawUnary("/xray.app.router.command.RoutingService/ListRule")},
+		},
+		Streams: []grpc.StreamDesc{
+			{StreamName: "SubscribeRoutingStats", Handler: func(_ any, stream grpc.ServerStream) error {
+				return grpcpb.ProxyUnknownStream(stream, rp.p.backendCC)
+			}, ServerStreams: true},
+		},
+	}, rp)
+}
+
 func StartProxy(ctx context.Context, cfg ProxyConfig) (*Proxy, error) {
 	if strings.TrimSpace(cfg.FrontendListen) == "" {
 		return nil, errors.New("shim frontend listen address is required")
@@ -97,13 +153,9 @@ func StartProxy(ctx context.Context, cfg ProxyConfig) (*Proxy, error) {
 		lastReported:      make(map[string]int64),
 	}
 
-	frontSrv := grpc.NewServer(grpc.ForceServerCodec(encoding.GetCodec(grpcpb.CodecName)))
-	grpcpb.RegisterStatsServiceServer(frontSrv, &statsProxy{p: p})
-	grpcpb.RegisterHandlerServiceServer(frontSrv, &handlerProxy{p: p})
-	grpcpb.RegisterRoutingServiceServer(frontSrv, &routerProxy{p: p})
-	p.frontSrv = frontSrv
+	p.frontSrv = newFrontendServer(p)
 
-	go func() { _ = frontSrv.Serve(frontLn) }()
+	go func() { _ = p.frontSrv.Serve(frontLn) }()
 	return p, nil
 }
 
@@ -118,7 +170,10 @@ func dialBackendWithRetry(ctx context.Context, network, addr string, timeout tim
 		dialCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		cc, err := grpc.NewClient(target,
 			grpc.WithTransportCredentials(insecure.NewCredentials()),
-			grpc.WithDefaultCallOptions(grpc.CallContentSubtype(grpcpb.CodecName)),
+			grpc.WithDefaultCallOptions(
+				grpc.CallContentSubtype(grpcpb.CodecName),
+				grpc.MaxCallRecvMsgSize(maxGRPCMessageBytes),
+			),
 		)
 		if err == nil {
 			cc.Connect()
@@ -250,11 +305,11 @@ func (s *statsProxy) GetStatsOnline(ctx context.Context, req *grpcpb.GetStatsReq
 	return s.p.statsBE.GetStatsOnline(ctx, req)
 }
 
-func (s *statsProxy) GetSysStats(ctx context.Context, raw *grpcpb.RawMessage) (*grpcpb.RawMessage, error) {
+func (s *statsProxy) GetSysStats(ctx context.Context, raw *grpcpb.RawBytes) (*grpcpb.RawBytes, error) {
 	return s.p.statsBE.GetSysStats(ctx, raw)
 }
 
-func (s *statsProxy) GetStatsOnlineIpList(ctx context.Context, raw *grpcpb.RawMessage) (*grpcpb.RawMessage, error) {
+func (s *statsProxy) GetStatsOnlineIpList(ctx context.Context, raw *grpcpb.RawBytes) (*grpcpb.RawBytes, error) {
 	return s.p.statsBE.GetStatsOnlineIpList(ctx, raw)
 }
 
@@ -475,14 +530,14 @@ type handlerProxy struct {
 	p *Proxy
 }
 
-func (h *handlerProxy) AddInbound(ctx context.Context, raw *grpcpb.RawMessage) (*grpcpb.RawMessage, error) {
+func (h *handlerProxy) AddInbound(ctx context.Context, raw *grpcpb.RawBytes) (*grpcpb.RawBytes, error) {
 	if raw != nil && len(raw.Data) > 0 {
 		p := h.p.currentTable()
 		updated, err := grpcpb.RewriteAddInboundReqEmail(raw.Data, "", func(tag, email string) string {
 			return p.RewriteEmailForInbound(tag, email)
 		})
 		if err == nil {
-			raw = &grpcpb.RawMessage{Data: updated}
+			raw = &grpcpb.RawBytes{Data: updated}
 		}
 	}
 	return h.p.handlerBE.Passthrough(ctx, "AddInbound", raw)
@@ -497,13 +552,23 @@ func (h *handlerProxy) AlterInbound(ctx context.Context, req *grpcpb.AlterInboun
 		}
 		switch opType {
 		case "AddUserOperation", "xray.app.proxyman.command.AddUserOperation":
+			var origEmail, shimEmail string
 			rewritten, changed, err := grpcpb.RewriteAddUserOpEmail(req.Operation.Value, func(email string) string {
-				return p.RewriteEmailForInbound(req.Tag, email)
+				origEmail = email
+				shimEmail = p.RewriteEmailForInbound(req.Tag, email)
+				return shimEmail
 			})
 			if err != nil {
 				return nil, err
 			}
 			if changed {
+				// Remove any stale plain-email registration on this inbound before
+				// inserting the shim-scoped email so a user is never registered twice.
+				if origEmail != "" && shimEmail != origEmail {
+					if remAny, err := grpcpb.EncodeRemoveUserAny(origEmail); err == nil {
+						_, _ = h.p.handlerBE.AlterInbound(ctx, &grpcpb.AlterInboundRequest{Tag: req.Tag, Operation: remAny})
+					}
+				}
 				anyOp, err := grpcpb.EncodeAnyRaw(req.Operation.TypeUrl, rewritten)
 				if err != nil {
 					return nil, err
@@ -511,18 +576,40 @@ func (h *handlerProxy) AlterInbound(ctx context.Context, req *grpcpb.AlterInboun
 				req = &grpcpb.AlterInboundRequest{Tag: req.Tag, Operation: anyOp}
 			}
 		case "RemoveUserOperation", "xray.app.proxyman.command.RemoveUserOperation":
-			rewritten, changed, err := grpcpb.RewriteRemoveUserOpEmail(req.Operation.Value, func(email string) string {
-				return p.RewriteEmailForInbound(req.Tag, email)
+			var origEmail string
+			_, _, err := grpcpb.RewriteRemoveUserOpEmail(req.Operation.Value, func(email string) string {
+				origEmail = email
+				return email
 			})
 			if err != nil {
 				return nil, err
 			}
-			if changed {
-				anyOp, err := grpcpb.EncodeAnyRaw(req.Operation.TypeUrl, rewritten)
-				if err != nil {
-					return nil, err
+			if origEmail != "" {
+				// Always remove both the shim-scoped label and the plain email so live
+				// deletion succeeds even if the inbound's factor toggled since AddUser.
+				targets := []string{EncodeShimEmail(req.Tag, origEmail), origEmail}
+				var resp *grpcpb.AlterInboundResponse
+				var lastErr error
+				removedAny := false
+				for _, target := range targets {
+					opAny, err := grpcpb.EncodeRemoveUserAny(target)
+					if err != nil {
+						return nil, err
+					}
+					r, err := h.p.handlerBE.AlterInbound(ctx, &grpcpb.AlterInboundRequest{Tag: req.Tag, Operation: opAny})
+					if err == nil {
+						resp = r
+						removedAny = true
+					} else if lastErr == nil {
+						lastErr = err
+					}
 				}
-				req = &grpcpb.AlterInboundRequest{Tag: req.Tag, Operation: anyOp}
+				if removedAny {
+					return resp, nil
+				}
+				if lastErr != nil {
+					return nil, lastErr
+				}
 			}
 		}
 	}
@@ -555,7 +642,7 @@ func (h *handlerProxy) GetInboundUsersCount(ctx context.Context, req *grpcpb.Get
 	return h.p.handlerBE.GetInboundUsersCount(ctx, req)
 }
 
-func (h *handlerProxy) Passthrough(method string, ctx context.Context, raw *grpcpb.RawMessage) (*grpcpb.RawMessage, error) {
+func (h *handlerProxy) Passthrough(method string, ctx context.Context, raw *grpcpb.RawBytes) (*grpcpb.RawBytes, error) {
 	return h.p.handlerBE.Passthrough(ctx, method, raw)
 }
 
@@ -564,12 +651,54 @@ type routerProxy struct {
 	p *Proxy
 }
 
-func (r *routerProxy) TestRoute(ctx context.Context, raw *grpcpb.RawMessage) (*grpcpb.RawMessage, error) {
+func (r *routerProxy) TestRoute(ctx context.Context, raw *grpcpb.RawBytes) (*grpcpb.RawBytes, error) {
 	return r.p.routerBE.TestRoute(ctx, raw)
 }
 
+func (r *routerProxy) GetBalancerInfo(ctx context.Context, raw *grpcpb.RawBytes) (*grpcpb.RawBytes, error) {
+	return r.p.routerBE.GetBalancerInfo(ctx, raw)
+}
+
+func (r *routerProxy) OverrideBalancerTarget(ctx context.Context, raw *grpcpb.RawBytes) (*grpcpb.RawBytes, error) {
+	return r.p.routerBE.OverrideBalancerTarget(ctx, raw)
+}
+
+func (r *routerProxy) AddRule(ctx context.Context, raw *grpcpb.RawBytes) (*grpcpb.RawBytes, error) {
+	return r.p.routerBE.AddRule(ctx, raw)
+}
+
+func (r *routerProxy) RemoveRule(ctx context.Context, raw *grpcpb.RawBytes) (*grpcpb.RawBytes, error) {
+	return r.p.routerBE.RemoveRule(ctx, raw)
+}
+
+func (r *routerProxy) ListRule(ctx context.Context, raw *grpcpb.RawBytes) (*grpcpb.RawBytes, error) {
+	return r.p.routerBE.ListRule(ctx, raw)
+}
+
 func (r *routerProxy) SubscribeRoutingStats(stream grpc.ServerStream) error {
-	return status.Error(codes.Unimplemented, "SubscribeRoutingStats pass-through not enabled")
+	return grpcpb.ProxyUnknownStream(stream, r.p.backendCC)
+}
+
+func statsUnary(fn func(context.Context, any) (any, error), _ bool) grpc.MethodHandler {
+	return func(_ any, ctx context.Context, dec func(any) error, interceptor grpc.UnaryServerInterceptor) (any, error) {
+		return fn(ctx, dec)
+	}
+}
+
+func handlerUnary(fn func(context.Context, any) (any, error)) grpc.MethodHandler {
+	return func(_ any, ctx context.Context, dec func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
+		return fn(ctx, dec)
+	}
+}
+
+func handlerPassthroughRaw(fn func(context.Context, *grpcpb.RawBytes) (*grpcpb.RawBytes, error)) grpc.MethodHandler {
+	return func(_ any, ctx context.Context, dec func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
+		in := new(grpcpb.RawBytes)
+		if err := dec(in); err != nil {
+			return nil, err
+		}
+		return fn(ctx, in)
+	}
 }
 
 func (p *Proxy) currentTable() *CompiledTable {

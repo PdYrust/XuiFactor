@@ -17,6 +17,7 @@ type RewrittenConfig struct {
 	FrontendListen string
 	BackendNetwork string // "unix" or "tcp"
 	BackendAddress string
+	SOCKPerm       string
 	Tags           []string
 }
 
@@ -50,6 +51,7 @@ func RewriteConfig(raw []byte, snap PolicySnapshot, backendSock string) (Rewritt
 	out := RewrittenConfig{
 		BackendNetwork: "unix",
 		BackendAddress: backendSock,
+		SOCKPerm:       "0600",
 	}
 
 	// Redirect api.listen to our private backend unix socket.
@@ -61,7 +63,7 @@ func RewriteConfig(raw []byte, snap PolicySnapshot, backendSock string) (Rewritt
 	if err := decodeObject(apiRaw, &apiDoc); err != nil {
 		return RewrittenConfig{}, fmt.Errorf("parse xray api section: %w", err)
 	}
-	apiTag, frontendListen, err := rewriteAPI(apiDoc, doc["inbounds"], backendSock)
+	apiTag, frontendListen, err := rewriteAPI(apiDoc, doc["inbounds"], backendSock, out.SOCKPerm)
 	if err != nil {
 		return RewrittenConfig{}, err
 	}
@@ -93,8 +95,14 @@ func RewriteConfig(raw []byte, snap PolicySnapshot, backendSock string) (Rewritt
 	return out, nil
 }
 
-func rewriteAPI(apiDoc map[string]json.RawMessage, inboundsRaw json.RawMessage, backendSock string) (apiTag string, frontendListen string, err error) {
-	apiDoc["listen"] = mustMarshalString(backendSock)
+func rewriteAPI(apiDoc map[string]json.RawMessage, inboundsRaw json.RawMessage, backendSock, sockPerm string) (apiTag string, frontendListen string, err error) {
+	// Xray's ListenSystemTCP splits comma-suffixed permissions on unix sockets
+	// (system_listener.go:176); append ,0600 so the socket is never world-writable.
+	if sockPerm != "" {
+		apiDoc["listen"] = mustMarshalString(backendSock + "," + sockPerm)
+	} else {
+		apiDoc["listen"] = mustMarshalString(backendSock)
+	}
 	_ = json.Unmarshal(apiDoc["tag"], &apiTag)
 
 	var inbounds []json.RawMessage

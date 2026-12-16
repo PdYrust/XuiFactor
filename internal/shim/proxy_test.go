@@ -13,7 +13,6 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/encoding"
 	"google.golang.org/grpc/status"
 
 	"github.com/PdYrust/XuiFactor/internal/shim/grpcpb"
@@ -149,14 +148,14 @@ func (f *fakeXrayBackend) GetInboundUsers(_ context.Context, req *grpcpb.GetInbo
 	return &grpcpb.GetInboundUserResponse{Raw: raw}, nil
 }
 
-func (f *fakeXrayBackend) AddInbound(_ context.Context, raw *grpcpb.RawMessage) (*grpcpb.RawMessage, error) {
+func (f *fakeXrayBackend) AddInbound(_ context.Context, raw *grpcpb.RawBytes) (*grpcpb.RawBytes, error) {
 	if f.onAddInbound != nil && raw != nil {
 		f.onAddInbound(raw.Data)
 	}
-	return &grpcpb.RawMessage{}, nil
+	return &grpcpb.RawBytes{}, nil
 }
 
-func (f *fakeXrayBackend) TestRoute(_ context.Context, raw *grpcpb.RawMessage) (*grpcpb.RawMessage, error) {
+func (f *fakeXrayBackend) TestRoute(_ context.Context, raw *grpcpb.RawBytes) (*grpcpb.RawBytes, error) {
 	return raw, nil
 }
 
@@ -167,7 +166,7 @@ func startFakeBackend(t *testing.T, dir string, backend *fakeXrayBackend) string
 	if err != nil {
 		t.Fatalf("listen unix backend: %v", err)
 	}
-	srv := grpc.NewServer(grpc.ForceServerCodec(encoding.GetCodec(grpcpb.CodecName)))
+	srv := grpc.NewServer(grpc.ForceServerCodec(grpcpb.ServerCodec()))
 	grpcpb.RegisterStatsServiceServer(srv, backend)
 	grpcpb.RegisterHandlerServiceServer(srv, backend)
 	grpcpb.RegisterRoutingServiceServer(srv, backend)
@@ -248,7 +247,6 @@ func TestProxyEndToEndSameHostMultiInboundDifferentFactors(t *testing.T) {
 	defer cancel()
 	conn, err := grpc.NewClient(frontAddr,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithDefaultCallOptions(grpc.CallContentSubtype(grpcpb.CodecName)),
 	)
 	if err != nil {
 		t.Fatalf("dial frontend: %v", err)
@@ -278,8 +276,9 @@ func TestProxyEndToEndSameHostMultiInboundDifferentFactors(t *testing.T) {
 	if got := backend.addedUsers["inbound-1"]; len(got) != 1 || got[0] != shimEmail1 {
 		t.Fatalf("backend addedUsers[inbound-1] = %q, want [%q]", got, shimEmail1)
 	}
-	if got := backend.removedUsers["inbound-1"]; len(got) != 1 || got[0] != shimEmail1 {
-		t.Fatalf("backend removedUsers[inbound-1] = %q, want [%q]", got, shimEmail1)
+	// AddUser first clears any stale plain email, then RemoveUser clears both shim and plain.
+	if got := backend.removedUsers["inbound-1"]; len(got) != 3 || got[0] != "ali@example.com" || got[1] != shimEmail1 || got[2] != "ali@example.com" {
+		t.Fatalf("backend removedUsers[inbound-1] = %q, want [ali %s ali]", got, shimEmail1)
 	}
 	backend.mu.Unlock()
 
@@ -379,7 +378,6 @@ func TestProxyMonotonicNonResetMatchesModern3xUI(t *testing.T) {
 	defer cancel()
 	conn, err := grpc.NewClient(frontAddr,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithDefaultCallOptions(grpc.CallContentSubtype(grpcpb.CodecName)),
 	)
 	if err != nil {
 		t.Fatalf("dial frontend: %v", err)

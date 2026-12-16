@@ -132,11 +132,11 @@ type QueryStatsResponse struct {
 func (r *QueryStatsResponse) MarshalWire() ([]byte, error) {
 	var dst []byte
 	for _, st := range r.Stat {
-		var err error
-		dst, err = appendMessageField(dst, 1, st)
+		b, err := st.MarshalWire()
 		if err != nil {
 			return nil, err
 		}
+		dst = appendBytesField(dst, 1, b)
 	}
 	return dst, nil
 }
@@ -222,7 +222,11 @@ type GetStatsResponse struct {
 }
 
 func (r *GetStatsResponse) MarshalWire() ([]byte, error) {
-	return appendMessageField(nil, 1, r.Stat)
+	b, err := r.Stat.MarshalWire()
+	if err != nil || len(b) == 0 {
+		return nil, err
+	}
+	return appendBytesField(nil, 1, b), nil
 }
 
 func (r *GetStatsResponse) UnmarshalWire(data []byte) error {
@@ -360,16 +364,18 @@ func (u *UserStat) MarshalWire() ([]byte, error) {
 	var dst []byte
 	dst = appendStringField(dst, 1, u.Email)
 	for _, ip := range u.Ips {
-		var err error
-		dst, err = appendMessageField(dst, 2, ip)
+		b, err := ip.MarshalWire()
 		if err != nil {
 			return nil, err
 		}
+		dst = appendBytesField(dst, 2, b)
 	}
-	var err error
-	dst, err = appendMessageField(dst, 3, u.Traffic)
-	if err != nil {
-		return nil, err
+	if u.Traffic != nil {
+		b, err := u.Traffic.MarshalWire()
+		if err != nil {
+			return nil, err
+		}
+		dst = appendBytesField(dst, 3, b)
 	}
 	return dst, nil
 }
@@ -476,11 +482,11 @@ type GetUsersStatsResponse struct {
 func (r *GetUsersStatsResponse) MarshalWire() ([]byte, error) {
 	var dst []byte
 	for _, u := range r.Users {
-		var err error
-		dst, err = appendMessageField(dst, 1, u)
+		b, err := u.MarshalWire()
 		if err != nil {
 			return nil, err
 		}
+		dst = appendBytesField(dst, 1, b)
 	}
 	return dst, nil
 }
@@ -562,8 +568,8 @@ type StatsServiceServer interface {
 	GetStats(context.Context, *GetStatsRequest) (*GetStatsResponse, error)
 	GetStatsOnline(context.Context, *GetStatsRequest) (*GetStatsResponse, error)
 	QueryStats(context.Context, *QueryStatsRequest) (*QueryStatsResponse, error)
-	GetSysStats(context.Context, *RawMessage) (*RawMessage, error)
-	GetStatsOnlineIpList(context.Context, *RawMessage) (*RawMessage, error)
+	GetSysStats(context.Context, *RawBytes) (*RawBytes, error)
+	GetStatsOnlineIpList(context.Context, *RawBytes) (*RawBytes, error)
 	GetAllOnlineUsers(context.Context, *GetAllOnlineUsersRequest) (*GetAllOnlineUsersResponse, error)
 	GetUsersStats(context.Context, *GetUsersStatsRequest) (*GetUsersStatsResponse, error)
 }
@@ -572,8 +578,8 @@ type StatsServiceClient interface {
 	GetStats(ctx context.Context, in *GetStatsRequest, opts ...grpc.CallOption) (*GetStatsResponse, error)
 	GetStatsOnline(ctx context.Context, in *GetStatsRequest, opts ...grpc.CallOption) (*GetStatsResponse, error)
 	QueryStats(ctx context.Context, in *QueryStatsRequest, opts ...grpc.CallOption) (*QueryStatsResponse, error)
-	GetSysStats(ctx context.Context, in *RawMessage, opts ...grpc.CallOption) (*RawMessage, error)
-	GetStatsOnlineIpList(ctx context.Context, in *RawMessage, opts ...grpc.CallOption) (*RawMessage, error)
+	GetSysStats(ctx context.Context, in *RawBytes, opts ...grpc.CallOption) (*RawBytes, error)
+	GetStatsOnlineIpList(ctx context.Context, in *RawBytes, opts ...grpc.CallOption) (*RawBytes, error)
 	GetAllOnlineUsers(ctx context.Context, in *GetAllOnlineUsersRequest, opts ...grpc.CallOption) (*GetAllOnlineUsersResponse, error)
 	GetUsersStats(ctx context.Context, in *GetUsersStatsRequest, opts ...grpc.CallOption) (*GetUsersStatsResponse, error)
 }
@@ -602,14 +608,14 @@ func (c *statsClient) QueryStats(ctx context.Context, in *QueryStatsRequest, opt
 	return out, err
 }
 
-func (c *statsClient) GetSysStats(ctx context.Context, in *RawMessage, opts ...grpc.CallOption) (*RawMessage, error) {
-	out := new(RawMessage)
+func (c *statsClient) GetSysStats(ctx context.Context, in *RawBytes, opts ...grpc.CallOption) (*RawBytes, error) {
+	out := new(RawBytes)
 	err := c.cc.Invoke(ctx, "/xray.app.stats.command.StatsService/GetSysStats", in, out, opts...)
 	return out, err
 }
 
-func (c *statsClient) GetStatsOnlineIpList(ctx context.Context, in *RawMessage, opts ...grpc.CallOption) (*RawMessage, error) {
-	out := new(RawMessage)
+func (c *statsClient) GetStatsOnlineIpList(ctx context.Context, in *RawBytes, opts ...grpc.CallOption) (*RawBytes, error) {
+	out := new(RawBytes)
 	err := c.cc.Invoke(ctx, "/xray.app.stats.command.StatsService/GetStatsOnlineIpList", in, out, opts...)
 	return out, err
 }
@@ -637,10 +643,10 @@ func (UnimplementedStatsServiceServer) GetStatsOnline(context.Context, *GetStats
 func (UnimplementedStatsServiceServer) QueryStats(context.Context, *QueryStatsRequest) (*QueryStatsResponse, error) {
 	return nil, grpc.Errorf(12, "QueryStats not implemented")
 }
-func (UnimplementedStatsServiceServer) GetSysStats(context.Context, *RawMessage) (*RawMessage, error) {
+func (UnimplementedStatsServiceServer) GetSysStats(context.Context, *RawBytes) (*RawBytes, error) {
 	return nil, grpc.Errorf(12, "GetSysStats not implemented")
 }
-func (UnimplementedStatsServiceServer) GetStatsOnlineIpList(context.Context, *RawMessage) (*RawMessage, error) {
+func (UnimplementedStatsServiceServer) GetStatsOnlineIpList(context.Context, *RawBytes) (*RawBytes, error) {
 	return nil, grpc.Errorf(12, "GetStatsOnlineIpList not implemented")
 }
 func (UnimplementedStatsServiceServer) GetAllOnlineUsers(context.Context, *GetAllOnlineUsersRequest) (*GetAllOnlineUsersResponse, error) {
@@ -695,7 +701,7 @@ func RegisterStatsServiceServer(s grpc.ServiceRegistrar, srv StatsServiceServer)
 				})
 			}},
 			{MethodName: "GetSysStats", Handler: func(_ any, ctx context.Context, dec func(any) error, interceptor grpc.UnaryServerInterceptor) (any, error) {
-				in := new(RawMessage)
+				in := new(RawBytes)
 				if err := dec(in); err != nil {
 					return nil, err
 				}
@@ -704,11 +710,11 @@ func RegisterStatsServiceServer(s grpc.ServiceRegistrar, srv StatsServiceServer)
 				}
 				info := &grpc.UnaryServerInfo{Server: srv, FullMethod: "/xray.app.stats.command.StatsService/GetSysStats"}
 				return interceptor(ctx, in, info, func(ctx context.Context, req any) (any, error) {
-					return srv.GetSysStats(ctx, req.(*RawMessage))
+					return srv.GetSysStats(ctx, req.(*RawBytes))
 				})
 			}},
 			{MethodName: "GetStatsOnlineIpList", Handler: func(_ any, ctx context.Context, dec func(any) error, interceptor grpc.UnaryServerInterceptor) (any, error) {
-				in := new(RawMessage)
+				in := new(RawBytes)
 				if err := dec(in); err != nil {
 					return nil, err
 				}
@@ -717,7 +723,7 @@ func RegisterStatsServiceServer(s grpc.ServiceRegistrar, srv StatsServiceServer)
 				}
 				info := &grpc.UnaryServerInfo{Server: srv, FullMethod: "/xray.app.stats.command.StatsService/GetStatsOnlineIpList"}
 				return interceptor(ctx, in, info, func(ctx context.Context, req any) (any, error) {
-					return srv.GetStatsOnlineIpList(ctx, req.(*RawMessage))
+					return srv.GetStatsOnlineIpList(ctx, req.(*RawBytes))
 				})
 			}},
 			{MethodName: "GetAllOnlineUsers", Handler: func(_ any, ctx context.Context, dec func(any) error, interceptor grpc.UnaryServerInterceptor) (any, error) {
@@ -751,7 +757,6 @@ func RegisterStatsServiceServer(s grpc.ServiceRegistrar, srv StatsServiceServer)
 	}, srv)
 }
 
-// Helper so strings import is always clean for downstream callers.
 func MatchStatPattern(name, pattern string) bool {
 	return pattern == "" || strings.Contains(name, pattern)
 }
